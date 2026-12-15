@@ -637,7 +637,7 @@ const RAG_KNOWLEDGE_ENTRY_NAME = "[ANIMA_Knowledge_Container]";
  * 更新或创建知识库世界书条目
  * @param {string} content - 要写入的知识库内容
  */
-export async function updateKnowledgeEntry(content) {
+export async function updateKnowledgeEntry(content, isCurrent = () => true) {
   const context = SillyTavern.getContext();
   const chatId = context.chatId;
 
@@ -655,7 +655,9 @@ export async function updateKnowledgeEntry(content) {
     console.log(`[Anima KB] 自动创建/关联世界书: ${wbName}`);
   }
 
+  if (!isCurrent()) return;
   const entries = await window.TavernHelper.getWorldbook(wbName);
+  if (!isCurrent()) return;
 
   // 🔴 [修改 1] 将 e.comment 改为 e.name
   const exists = entries.some((e) => e.name === RAG_KNOWLEDGE_ENTRY_NAME);
@@ -667,16 +669,14 @@ export async function updateKnowledgeEntry(content) {
   if (exists) {
     // A. 更新现有条目
     await window.TavernHelper.updateWorldbookWith(wbName, (currentEntries) => {
-      // 🔴 [修改 2] 将 e.comment 改为 e.name
+      if (!isCurrent()) return currentEntries;
       const target = currentEntries.find(
         (e) => e.name === RAG_KNOWLEDGE_ENTRY_NAME,
       );
       if (target) {
-        if (target.content !== content) {
-          target.content = content || "";
-          target.enabled = !!content;
-          applyEntrySettings(target, kbSettings);
-        }
+        target.content = content || "";
+        target.enabled = !!content;
+        applyEntrySettings(target, kbSettings);
         // 补个保险：确保 comment 也被更新（以防万一）
         target.comment = RAG_KNOWLEDGE_ENTRY_NAME;
       }
@@ -706,7 +706,7 @@ export async function updateKnowledgeEntry(content) {
 /**
  * 清理知识库条目 (置空并禁用)
  */
-export async function clearKnowledgeEntry() {
+export async function clearKnowledgeEntry(isCurrent = () => true) {
   // 1. 获取当前世界书名称
   const wbName = window.TavernHelper.getChatWorldbookName("current");
   if (!wbName) return;
@@ -714,7 +714,7 @@ export async function clearKnowledgeEntry() {
   // 2. 预检查
   const entries = await window.TavernHelper.getWorldbook(wbName);
 
-  // 🔴 [修改 3] 将 e.comment 改为 e.name
+  if (!isCurrent()) return;
   const target = entries.find((e) => e.name === RAG_KNOWLEDGE_ENTRY_NAME);
 
   // 如果条目不存在，或者已经是 (内容为空 且 禁用) 的状态，直接返回
@@ -730,13 +730,13 @@ export async function clearKnowledgeEntry() {
   await window.TavernHelper.updateWorldbookWith(
     wbName,
     (currentEntries) => {
-      // 🔴 [修改 4] 将 e.comment 改为 e.name
+      if (!isCurrent()) return currentEntries;
       const entry = currentEntries.find(
         (e) => e.name === RAG_KNOWLEDGE_ENTRY_NAME,
       );
       if (entry) {
         entry.content = "";
-        entry.enabled = true;
+        entry.enabled = false;
         entry.keys = ["rag_knowledge"];
       }
       return currentEntries;
@@ -1073,7 +1073,7 @@ export async function triggerVectorUpdate(index) {
  * [RAG专用] 更新或创建 RAG 容器条目
  * ⚡ 逻辑变更：优先使用传入 settings，但如果缺失，自动回退读取全局配置
  */
-export async function updateRagEntry(content, settings = {}) {
+export async function updateRagEntry(content, settings = {}, isCurrent = () => true) {
   if (!window.TavernHelper) return;
 
   const context = SillyTavern.getContext();
@@ -1082,6 +1082,7 @@ export async function updateRagEntry(content, settings = {}) {
 
   // 获取或初始化聊天世界书
   let wbName = await window.TavernHelper.getChatWorldbookName("current");
+  if (!isCurrent()) return;
   if (!wbName) {
     if (!content) return;
     const newWbName = chatId.replace(/\.(json|jsonl)$/i, "");
@@ -1116,23 +1117,22 @@ export async function updateRagEntry(content, settings = {}) {
       100,
   };
 
+  if (!isCurrent()) return;
   const entries = await window.TavernHelper.getWorldbook(wbName);
+  if (!isCurrent()) return;
   const targetEntry = entries.find((e) => e.name === RAG_ENTRY_NAME);
 
-  // 辅助函数：将 role 字符串转为数字 (ST标准: 0=System, 1=User, 2=Assistant)
-  const resolveRole = (roleStr) => {
-    if (roleStr === "user") return 1;
-    if (roleStr === "assistant") return 2;
-    return 0; // system
-  };
+  // Tavern Helper serializes position.role.
+  const role = ["system", "user", "assistant"][finalSettings.role] ?? finalSettings.role;
 
   if (targetEntry) {
     // === A. 更新模式 ===
     await window.TavernHelper.updateWorldbookWith(wbName, (currentEntries) => {
+      if (!isCurrent()) return currentEntries;
       const e = currentEntries.find((x) => x.uid === targetEntry.uid);
       if (e) {
         e.content = content;
-        e.enabled = true;
+        e.enabled = !!content;
 
         // 覆盖属性
         if (!e.strategy) e.strategy = {};
@@ -1148,7 +1148,7 @@ export async function updateRagEntry(content, settings = {}) {
           e.position.depth = 0;
         }
 
-        e.role = resolveRole(finalSettings.role);
+        e.position.role = role;
       }
       return currentEntries;
     });
@@ -1168,8 +1168,8 @@ export async function updateRagEntry(content, settings = {}) {
         type: finalSettings.position,
         depth: finalSettings.depth,
         order: finalSettings.order,
+        role,
       },
-      role: resolveRole(finalSettings.role),
       extra: {
         createdBy: "anima_rag",
       },
@@ -1182,7 +1182,7 @@ export async function updateRagEntry(content, settings = {}) {
  * [RAG专用] 清空 RAG 条目内容
  * 安全清理：只有当条目存在时才执行，绝不自动创建
  */
-export async function clearRagEntry() {
+export async function clearRagEntry(isCurrent = () => true) {
   if (!window.TavernHelper) return;
 
   // 1. 获取当前绑定的世界书，如果没有绑定，说明肯定没有 RAG 条目，直接跳过
@@ -1194,20 +1194,13 @@ export async function clearRagEntry() {
   const RAG_ENTRY_NAME = "[ANIMA_Chat_History_Container]";
   const targetEntry = entries.find((e) => e.name === RAG_ENTRY_NAME);
 
-  // 3. 只有存在时才执行更新
-  if (targetEntry) {
-    await window.TavernHelper.updateWorldbookWith(wbName, (currentEntries) => {
-      const e = currentEntries.find((x) => x.uid === targetEntry.uid);
-      if (e) {
-        e.content = ""; // 清空内容
-        // e.enabled = false; // 可选：清理后是否禁用？通常保持启用但内容为空即可，避免频繁开关导致闪烁
-      }
-      return currentEntries;
-    });
-    console.log("[Anima] RAG 条目内容已清理");
-  } else {
-    // 条目不存在，什么都不做
-  }
+  if (!isCurrent() || !targetEntry?.content) return;
+  await window.TavernHelper.updateWorldbookWith(wbName, (currentEntries) => {
+    if (!isCurrent()) return currentEntries;
+    const e = currentEntries.find((x) => x.uid === targetEntry.uid);
+    if (e) e.content = "";
+    return currentEntries;
+  });
 }
 
 /**

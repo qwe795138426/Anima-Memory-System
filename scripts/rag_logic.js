@@ -8,6 +8,10 @@ import { getBm25BackendConfig } from "./bm25_logic.js";
 let _isSwipeMode = false;
 let _lastRetrievalPayload = null;
 
+export function clearLastRetrievalPayload() {
+  _lastRetrievalPayload = null;
+}
+
 export function getLastRetrievalPayload() {
   return _lastRetrievalPayload;
 }
@@ -46,7 +50,7 @@ export function getEffectiveSettings() {
   // 2. 获取角色专属配置 (Key: anima_rag_settings)
   // 这是 角色卡 data.extensions 里的内容
   let charSettings = {};
-  if (context.characterId && context.characters[context.characterId]) {
+  if (context.characterId != null && context.characters?.[context.characterId]) {
     const charData = context.characters[context.characterId].data;
 
     // 🎯 核心修复：这里必须读取你实际保存的 Key "anima_rag_settings"
@@ -517,7 +521,8 @@ export async function queryDual({
   excludeIds,
   isSilent = false,
   bm25Configs,
-  kbPayload, // ✨ 确保这一行加上了！
+  isCurrent = () => true,
+  kbPayload,
 }) {
   const showToast = (msg, type = "info", title = "Anima RAG") => {
     if (!isSilent && window.toastr) {
@@ -735,6 +740,7 @@ export async function queryDual({
     let lastError = null;
 
     while (attempt < maxAttempts) {
+      if (!isCurrent()) return {};
       try {
         response = await callBackend("/query", {
           searchText,
@@ -778,6 +784,7 @@ export async function queryDual({
         }
         break; // 请求成功，跳出重试循环
       } catch (e) {
+        if (!isCurrent()) return {};
         attempt++;
         lastError = e;
         // 使用 e.message 或 e 本身，防止拿到的是一个复杂对象
@@ -809,6 +816,7 @@ export async function queryDual({
       };
     }
 
+    if (!isCurrent()) return {};
     _lastRetrievalPayload = {
       query: searchText,
       bm25Query: finalBm25Text,
@@ -861,7 +869,7 @@ export async function queryDual({
     if (response && response._debug_logs) {
       import("./rag.js")
         .then((uiModule) => {
-          if (uiModule.updateLastRetrievalResult) {
+          if (isCurrent() && uiModule.updateLastRetrievalResult) {
             uiModule.updateLastRetrievalResult({
               query: searchText,
               ...response, // 🟢 [修改] 展开所有后端返回的字段（包含 vector_chat_results, _debug_logs 等）

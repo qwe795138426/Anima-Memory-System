@@ -12,7 +12,6 @@ import {
   processMacros,
 } from "./utils.js";
 import { clearLastRetrievalResult, getChatRagFiles } from "./rag.js";
-import { getChatKbFiles } from "./db_api.js";
 import { getBm25BackendConfig } from "./bm25_logic.js";
 import { getKbSearchPayload } from "./knowledge.js";
 
@@ -224,6 +223,8 @@ async function constructBm25Query(chat, bm25Settings, ragSettings) {
   return finalQueryParts.join("\n\n").trim();
 }
 
+let retrievalRevision = 0;
+
 export async function initInterceptor() {
   globalThis.Anima_RAG_Interceptor = async function (
     chat,
@@ -239,7 +240,11 @@ export async function initInterceptor() {
       return;
     }
 
+    const revision = ++retrievalRevision;
     const context = SillyTavern.getContext();
+    const { chatId, chat: source, eventSource, event_types } = context;
+    const last = source?.at(-1);
+    const lastText = last?.mes;
     const settings = getEffectiveSettings();
 
     if (settings.rag_enabled === false) {
@@ -247,6 +252,19 @@ export async function initInterceptor() {
       return;
     }
 
+    let cancelled = false;
+    const cancel = () => { cancelled = true; };
+    const isCurrent = () => {
+      const now = SillyTavern.getContext();
+      return !cancelled && revision === retrievalRevision && now.chatId === chatId &&
+        now.chat === source && source?.at(-1) === last && last?.mes === lastText;
+    };
+    const invalidators = [event_types.CHAT_CHANGED, event_types.GENERATION_STOPPED];
+    for (const event of invalidators) eventSource.on(event, cancel);
+    const clearEntries = async () => {
+      if (isCurrent()) await clearRagEntry(isCurrent);
+      if (isCurrent()) await clearKnowledgeEntry(isCurrent);
+    };
     try {
       clearLastRetrievalResult();
 
@@ -264,7 +282,9 @@ export async function initInterceptor() {
       );
 
       // 3. 只要两者有一个不为空就继续执行
+      if (!isCurrent()) return;
       if (!vectorQueryText && !bm25QueryText) {
+        await clearEntries();
         console.log("[Anima] 检索文本全部为空，跳过");
         return;
       }
@@ -286,8 +306,10 @@ export async function initInterceptor() {
       }
 
       // 🟢 1. 使用智能清洗 ID，确保和向量库名字完全一致
+      if (!isCurrent()) return;
       const currentChatId = getSmartCollectionId();
-      const extraChatFiles = getChatRagFiles() || [];
+      // queryDual distinguishes first use (undefined) from an explicitly empty binding.
+      const extraChatFiles = getChatRagFiles();
 
       // ✨ 核心修复：不再无脑读取所有文件，而是获取受开关严格控制的载荷
       const kbPayload = getKbSearchPayload();
@@ -325,7 +347,7 @@ export async function initInterceptor() {
         processedDbIds.add(currentChatId);
       }
 
-      extraChatFiles.forEach((dbId) => {
+      (extraChatFiles ?? []).forEach((dbId) => {
         if (!processedDbIds.has(dbId)) {
           // 历史库保留各自映射；只有未映射库才使用角色默认词典。
           const dbDictName =
@@ -350,8 +372,10 @@ export async function initInterceptor() {
         extraChatFiles: extraChatFiles,
         excludeIds: recentData.ids,
         bm25Configs: bm25Configs,
-        kbPayload: kbPayload, // ✨ 将知识库载荷传给逻辑层
+        isCurrent,
+        kbPayload,
       });
+      if (!isCurrent()) return;
 
       // 🛑 [新增] 致命错误检查：如果检索重试3次依然崩溃，询问用户是否继续
       if (responsePayload._is_critical_failure) {
@@ -378,13 +402,11 @@ export async function initInterceptor() {
           );
         }
 
+        if (!isCurrent()) return;
         if (!userWantsToContinue) {
           console.warn("[Anima Interceptor] 用户主动中断了生成流程。");
-          if (typeof abort === "function") abort(); // 调用 ST 拦截器传来的 abort 中断机制
-
-          // 清理空数据防止下一次对话遭遇幽灵注入
-          await clearRagEntry();
-          await clearKnowledgeEntry();
+          if (typeof abort === "function") abort(true);
+          await clearEntries();
           return; // 强制退出当前拦截流程，终止请求！
         } else {
           console.log(
@@ -404,18 +426,17 @@ export async function initInterceptor() {
       const hasRecent = recentData.text && recentData.text.trim().length > 0;
 
       if (hasRag || hasRecent) {
-        finalMemoryContent = template
-          .replace(/\{\{chatHistory\}\}/gi, chatRagText)
-          .replace(/\{\{rag\}\}/gi, chatRagText);
-        finalMemoryContent = finalMemoryContent.replace(
-          /\{\{recent_history\}\}/gi,
-          recentData.text,
+        // One pass keeps dollar sequences and template-like text inside memories literal.
+        finalMemoryContent = template.replace(
+          /\{\{(chatHistory|rag|recent_history)\}\}/gi,
+          (_, key) => key.toLowerCase() === "recent_history" ? recentData.text : chatRagText,
         );
       } else {
         finalMemoryContent = "";
       }
 
-      await updateRagEntry(finalMemoryContent, injectCfg);
+      await updateRagEntry(finalMemoryContent, injectCfg, isCurrent);
+      if (!isCurrent()) return;
 
       // 🟢 2. 直接使用后端处理好的 merged_kb_results 拼接文本
       const formattedKbText = formatMergedKb(responsePayload.merged_kb_results);
@@ -431,17 +452,19 @@ export async function initInterceptor() {
         // 执行模板替换
         const finalKbContent = kbTemplate.replace(
           /\{\{knowledge\}\}/gi,
-          formattedKbText,
+          () => formattedKbText,
         );
         // 将带有提示词模板的最终文本写入 [ANIMA_Knowledge_Container]
-        await updateKnowledgeEntry(finalKbContent);
+        await updateKnowledgeEntry(finalKbContent, isCurrent);
       } else {
-        await updateKnowledgeEntry("");
+        await updateKnowledgeEntry("", isCurrent);
       }
     } catch (err) {
       console.error("[Anima Interceptor] Critical Error:", err);
-      await clearRagEntry();
-      await clearKnowledgeEntry();
+      await clearEntries();
+    } finally {
+      for (const event of invalidators) eventSource.removeListener(event, cancel);
+      if (!isCurrent() && typeof abort === "function") abort(true);
     }
   };
 

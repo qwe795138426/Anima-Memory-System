@@ -20,6 +20,7 @@ import {
   checkAndSyncDirtyVectors,
 } from "./rag_status.js";
 import { getAvailableCollections } from "./db_api.js";
+import { clearLastRetrievalPayload } from "./rag_logic.js";
 
 let regexComponent = null;
 // ==========================================
@@ -30,6 +31,7 @@ let _lastRetrievalResult = null;
 
 // ✅ 2. 新增：导出清理函数
 export function clearLastRetrievalResult() {
+  clearLastRetrievalPayload();
   _lastRetrievalResult = null;
   $("#rag_btn_last_result").removeClass("glow-effect"); // 去掉高亮
   // console.log("[Anima RAG] Last result cache cleared.");
