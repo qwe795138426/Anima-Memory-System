@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
+import { captureMessageRange } from '../scripts/utils.js';
 
 const source = readFileSync(new URL('../index.js', import.meta.url), 'utf8');
 
@@ -78,7 +79,12 @@ test('automation checks skip summary settings while generating or summarizing', 
   let summarizing = false;
   let runs = 0;
   const timers = new Set();
+  const turn = { mes: 'test' };
+  const context = { chatId: 'fixture', chat: [turn] };
   const env = {
+    context, captureMessageRange,
+    SillyTavern: { getContext: () => context },
+    managedReply: () => false,
     getSummarySettings: () => { settingsReads++; return { auto_run: true }; },
     getIsSummarizing: () => summarizing,
     runSummarizationTask: () => runs++,
@@ -86,7 +92,8 @@ test('automation checks skip summary settings while generating or summarizing', 
     setTimeout(fn) { timers.add(fn); return fn; },
     clearTimeout(fn) { timers.delete(fn); },
   };
-  const code = slice('let debounceTimer = null;', 'let chatGeneration = 0;');
+  const code = slice('const timers = new Map();', 'const delay = ms =>') +
+    slice('const captureSummaryTarget =', 'let chatGeneration = 0;');
   vm.runInNewContext(
     code + '\nglobalThis.setActive = (v) => { isGenerationActive = v; };\nglobalThis.triggerAutomationCheck = triggerAutomationCheck;',
     env,
@@ -107,6 +114,35 @@ test('automation checks skip summary settings while generating or summarizing', 
   env.triggerAutomationCheck('render', 100);
   assert.equal(settingsReads, 1);
   assert.equal(timers.size, 1);
-  for (const fn of timers) fn();
+  const flush = () => {
+    assert.equal(timers.size, 1);
+    const [fn] = timers;
+    timers.delete(fn);
+    fn();
+  };
+  flush();
   assert.equal(runs, 1);
+
+  for (const change of ['edit', 'switch', 'replace', 'candidate', 'unknown', 'metadata']) {
+    const modes = [];
+    let confirmed = true;
+    context.captureChatSession = mode => {
+      modes.push(mode);
+      return () => mode !== 'confirmed' || confirmed;
+    };
+    context.chatId = 'fixture';
+    context.chat = [{ mes: 'current', swipes: ['current', 'other'] }];
+    env.triggerAutomationCheck('render');
+    env.triggerAutomationCheck('generation_ended');
+    assert.deepEqual(modes, ['load', 'confirmed', 'prompt', 'load', 'confirmed', 'prompt']);
+    if (change === 'edit') context.chat[0].mes = 'changed';
+    if (change === 'switch') context.chatId = 'another';
+    if (change === 'replace') context.chat[0] = structuredClone(context.chat[0]);
+    if (change === 'candidate') context.chat[0].swipes[1] = 'edited candidate';
+    if (change === 'unknown') confirmed = false;
+    if (change === 'metadata') context.chatMetadata = { saved: true };
+    const before = runs;
+    flush();
+    assert.equal(runs - before, Number(change === 'metadata'), change);
+  }
 });

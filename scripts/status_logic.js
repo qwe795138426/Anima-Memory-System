@@ -1,3 +1,4 @@
+import { statusPrompts } from "../config/memory_prompts.js";
 import { validateStatusData } from "./status_zod.js";
 import {
   getContextData,
@@ -9,9 +10,12 @@ import {
   applyRegexRules,
   createRenderContext,
   customMacroReplacers,
+  captureChatOwner,
+  captureMessageRange,
 } from "./utils.js";
 import { generateText } from "./api.js";
 import { safeGetChatWorldbookName } from "./worldbook_api.js";
+import { getScriptsByType, saveScriptsByType, SCRIPT_TYPES, regex_placement, substitute_find_regex } from "../../../regex/engine.js";
 
 /**
  * @typedef {Object} ExtensionSettings
@@ -523,7 +527,7 @@ async function constructStatusPrompt(statusConfig, contextData, targetMsgId) {
   const incrementalText = incResult.text;
 
   // 3. 准备规则
-  const rules = statusConfig.prompt_rules || [];
+  const rules = statusPrompts(statusConfig.prompt_rules);
 
   // 5. 遍历规则
   for (const rule of rules) {
@@ -605,29 +609,17 @@ async function constructStatusPrompt(statusConfig, contextData, targetMsgId) {
 }
 
 export async function triggerStatusUpdate(targetMsgId, options = {}) {
-  const { signal } = options || {};
+  const { signal, effect } = options || {};
 
-  console.log(`[Anima Status] 🚀 Trigger Update for Msg #${targetMsgId}`);
-  window.dispatchEvent(new CustomEvent("anima:status_sync_start"));
-  if (signal?.aborted) return false;
-
-  const statusConfig = getStatusSettings();
-  const contextData = getContextData();
-
-  // 构建 Prompt
-  const { messages, baseStatus } = await constructStatusPrompt(
-    statusConfig,
-    contextData,
-    targetMsgId,
-  );
-
-  if (activeStatusUpdates.has(targetMsgId)) {
-    console.warn(
-      `[Anima Status] 跳过重复状态更新请求：Msg #${targetMsgId} 已在处理中`,
-    );
-    return false;
-  }
-  activeStatusUpdates.add(targetMsgId);
+  const getContext = () => SillyTavern.getContext();
+  const target = getContext().chat?.[targetMsgId];
+  if (!target || target.is_user || target.is_system || target.extra?.background_draft || signal?.aborted) return false;
+  const ownsChat = captureChatOwner(getContext);
+  const range = captureMessageRange(getContext, Number(targetMsgId), Number(targetMsgId), { prompt: !effect });
+  const settle = effect && getContext().captureChatSession?.('settle');
+  const ownsTurn = () => range() && !signal?.aborted && (!effect || (effect.current() && effect.last === target && effect.index === Number(targetMsgId)));
+  if (!ownsTurn() || activeStatusUpdates.has(target)) return false;
+  activeStatusUpdates.add(target);
 
   // 辅助函数：强制刷新 UI (显示未同步或错误状态)
   const forceRefreshUI = () => {
@@ -643,18 +635,23 @@ export async function triggerStatusUpdate(targetMsgId, options = {}) {
     }
   };
 
-  if (!messages || messages.length === 0) {
-    activeStatusUpdates.delete(targetMsgId);
-    return false;
-  }
-
   try {
+    window.dispatchEvent(new CustomEvent("anima:status_sync_start"));
+    const { messages, baseStatus } = await constructStatusPrompt(getStatusSettings(), getContextData(), targetMsgId);
+    if (!ownsTurn() || !messages?.length) return false;
     // 1. 请求 API
     throwIfStatusSyncAborted(signal);
+    if (effect) await effect.begin();
+    if (!ownsTurn()) return false;
     const responseText = await generateText(messages, "status", null, {
       signal,
+      statusTicket: effect?.pilot ? effect.dispatchTicket() : undefined,
     });
+    if (settle && !await settle()) return false;
+    if (!ownsTurn()) return false;
+    if (effect?.pilot) await effect.progress("received");
     throwIfStatusSyncAborted(signal);
+    if (!ownsTurn()) return false;
     /* 测试样本
     console.log("正在模拟 LLM 返回脏数据...");
     const responseText = JSON.stringify({
@@ -681,8 +678,6 @@ export async function triggerStatusUpdate(targetMsgId, options = {}) {
       return false; // ❌ 终止：不写入
     }
 
-    console.log(`[Anima Debug] 📡 副API 原始返回 (Raw):\n${responseText}`);
-
     // 3. 解析 JSON
     const rawResult = extractJsonResult(responseText);
     const payload =
@@ -699,7 +694,7 @@ export async function triggerStatusUpdate(targetMsgId, options = {}) {
 
     // 防止模型返回了报错信息 (例如 { "error": "..." })
     if (payload.error || payload.code || payload.detail) {
-      console.error("[Anima] ❌ 检测到 JSON 包含错误信息，停止更新:", payload);
+      console.error("[Anima] 副 API 返回错误，停止更新");
       forceRefreshUI();
       return false; // ❌ 终止：不写入
     }
@@ -733,14 +728,16 @@ export async function triggerStatusUpdate(targetMsgId, options = {}) {
 
     // 7. Zod 校验
     try {
+      if (effect?.pilot && (!(window.z ?? window.Zod?.z) || !window._)) throw Error("缺少状态校验库");
       candidateData = validateStatusData(candidateData, oldAnimaData);
       console.log("[Anima] Zod 校验通过 ✅");
-      showStatusChangeToast(updates);
+      if (!effect?.pilot) showStatusChangeToast(updates);
     } catch (validationError) {
-      console.error("[Anima] Zod 校验拦截 🛑:", validationError.message);
+      if (effect?.pilot) await effect.progress("invalid");
+      console.error("[Anima] 状态校验未通过");
       if (window.toastr) {
         window.toastr.error(
-          `状态更新被拦截: ${validationError.message}`,
+          effect ? "状态校验未通过，未保存。" : `状态更新被拦截: ${validationError.message}`,
           "Anima 安全中心",
         );
       }
@@ -757,7 +754,12 @@ export async function triggerStatusUpdate(targetMsgId, options = {}) {
     }
     // 8. 📝 最终写入 (只有这一行代码会修改数据库)
     throwIfStatusSyncAborted(signal);
-    await saveStatusToMessage(targetMsgId, { anima_data: candidateData });
+    if (!ownsTurn()) return false;
+    if (effect?.pilot) await effect.progress("commit");
+    if (effect) await effect.check();
+    if (!ownsTurn()) return false;
+    const saved = await saveStatusToMessage(targetMsgId, { anima_data: candidateData }, "auto", effect);
+    if (saved === false || !ownsChat() || signal?.aborted || (effect && (saved !== true || !effect.current()))) return false;
 
     // 9. 成功后的事件广播
     const event = new CustomEvent("anima:status_updated", {
@@ -767,6 +769,7 @@ export async function triggerStatusUpdate(targetMsgId, options = {}) {
     console.log(`[Anima] Update Complete...`);
     return true;
   } catch (e) {
+    if (!ownsChat()) return false;
     if (isStatusAbortError(e)) {
       console.info(`[Anima Status] 用户取消状态同步：Msg #${targetMsgId}`);
       forceRefreshUI();
@@ -776,15 +779,15 @@ export async function triggerStatusUpdate(targetMsgId, options = {}) {
     // 🔥【关键修复 Q2】异常捕获
     // 这里捕获所有错误（包括 api.js 抛出的 401/500/空内容）
     // 只要进入 catch，绝对不执行写入。
-    console.error("[Anima] Update failed (Exception):", e);
+    console.error("[Anima] 状态更新失败");
 
     // 显示更友好的错误提示 (e.message 现在会包含 api.js 传递的状态码)
-    showStatusErrorToast("状态更新异常: " + e.message);
+    showStatusErrorToast(effect ? "状态更新未确认，请核对任务回执与用量。" : "状态更新异常: " + e.message);
 
     forceRefreshUI();
     return false; // ❌ 终止：报错不写入
   } finally {
-    activeStatusUpdates.delete(targetMsgId);
+    activeStatusUpdates.delete(target);
   }
 }
 
@@ -907,10 +910,7 @@ export function checkReplyIntegrity(content) {
   // ============================================================
   // C. 均未通过 -> 拦截
   // ============================================================
-  const lastChar = trimmedContent.slice(-1); // 获取最后一个字符用于日志
-  console.warn(
-    `[Anima Defense] ⛔ 拦截：回复似乎被截断。结尾字符: [${lastChar}] (未匹配默认或自定义规则)`,
-  );
+  console.warn("[Anima Defense] 回复可能被截断");
   return false;
 }
 
@@ -946,6 +946,7 @@ export async function saveStatusToMessage(
   msgId,
   fullStatusData,
   updateType = "auto",
+  effect = null,
 ) {
   if (msgId === undefined || msgId === null) {
     console.error("[Anima Debug] ❌ 写入失败：楼层 ID 无效 (undefined/null)");
@@ -953,8 +954,11 @@ export async function saveStatusToMessage(
   }
   /*console.group(`[Anima Trace] 正在尝试写入楼层 #${msgId}`);
   console.log("写入源 (updateType):", updateType);
-  console.log("调用堆栈:", new Error().stack); // 🔥 这行代码会告诉你到底是谁调用的
+  if (!effect?.pilot) console.log("调用堆栈:", new Error().stack);
   console.groupEnd();*/
+  const ownsChat = captureChatOwner(() => SillyTavern.getContext());
+  const ownsTurn = captureMessageRange(() => SillyTavern.getContext(), Number(msgId), Number(msgId));
+  if (effect && (!ownsTurn() || !effect.current() || effect.index !== Number(msgId) || effect.last !== SillyTavern.getContext().chat[msgId])) return false;
   console.log(`[Anima Debug] 💾 准备写入状态到楼层 #${msgId}`);
   if (window.TavernHelper) {
     try {
@@ -968,6 +972,7 @@ export async function saveStatusToMessage(
         (m) => String(m.message_id) === String(msgId),
       );
 
+      if (effect && (!targetMsg || targetMsg.message !== effect.last.mes || (targetMsg.swipe_id ?? 0) !== (effect.last.swipe_id ?? 0))) return false;
       // 3. 【绝对防御】User 楼层禁写锁
       if (targetMsg) {
         const context = SillyTavern.getContext();
@@ -982,6 +987,7 @@ export async function saveStatusToMessage(
           (targetMsg.name && targetMsg.name === "User");
 
         if (isUser) {
+          if (effect) return false;
           console.error(
             `[Anima Security] 🛑 严重拦截：阻止了向 User 楼层 (#${msgId}) 写入变量！来源: ${updateType}`,
           );
@@ -1009,6 +1015,7 @@ export async function saveStatusToMessage(
       }
     } catch (e) {
       // 这里的 catch 必须紧跟在 try 的 } 后面，不能有任何其他代码隔开
+      if (effect) return false;
       console.warn("[Anima Security] 安全检查时发生异常 (非致命):", e);
     }
   }
@@ -1031,26 +1038,40 @@ export async function saveStatusToMessage(
       oldAnimaData = JSON.parse(JSON.stringify(oldVars.anima_data));
     }
   } catch (e) {
+    if (effect) return false;
     console.warn("[Anima] 获取旧数据失败，将视为第一次初始化", e);
   }
   // ============================================================
   try {
-    // 1. 保存变量 (使用 variables.d.ts 中的 replaceVariables)
-    // 注意：replaceVariables 在接口定义中返回 void (同步)，不需要 await，但加了也没事
-    await window.TavernHelper.updateVariablesWith(
-      (variables) => {
-        // 确保我们将 fullStatusData 里的内容直接赋值给 variables
-        // 这样如果 fullStatusData.anima_data 里少了某个 Key，variables 里也会对应消失
-        if (fullStatusData && typeof fullStatusData === "object") {
-          Object.assign(variables, fullStatusData);
-        }
-        return variables;
-      },
-      {
-        type: "message",
-        message_id: msgId,
-      },
-    );
+    if (effect) {
+      // One synchronous helper mutation for both the selected swipe and its
+      // data. Do not yield between checking the grant and starting the write.
+      await effect.check();
+      if (!ownsTurn() || !effect.current() || effect.signal?.aborted || !fullStatusData.anima_data) return false;
+      const data = { ...window.TavernHelper.getVariables({ type: 'message', message_id: msgId }), ...fullStatusData };
+      const patch = effect.prepareStatus(fullStatusData.anima_data);
+      await window.TavernHelper.setChatMessages([{ message_id: msgId, data, message: patch.message }], { refresh: 'none' });
+      if (!ownsChat() || effect.signal?.aborted || !patch.canSave()) return false;
+      const context = SillyTavern.getContext();
+      const confirmed = context.captureChatSession?.('confirmed');
+      const saved = await context.saveChat({ beforeGeneration: true, throwOnFailure: true });
+      // Older hosts return true. The integrated host returns void on success;
+      // only its exact saved snapshot can confirm that case.
+      if (saved === false || (saved !== true && !confirmed?.()) || !ownsChat() || !effect.current()) return false;
+      await effect.check();
+      if (!effect.current()) return false;
+      // The helper's redraw API also schedules a save. Use the host renderer
+      // when available so an acknowledged write doesn't enqueue another one.
+      if (context.updateMessageBlock) context.updateMessageBlock(msgId, effect.last);
+      else await window.TavernHelper.setChatMessages([{ message_id: msgId }]);
+      if (!effect.current()) return false;
+    } else {
+      await window.TavernHelper.updateVariablesWith(variables => {
+        if (!ownsChat()) throw Error('Status target changed');
+        return typeof fullStatusData === 'object' ? Object.assign(variables, fullStatusData) : variables;
+      }, { type: 'message', message_id: msgId });
+    }
+    if (!ownsChat()) return false;
     console.log(`[Anima Debug] ✅ 变量已保存到 Variable Manager`);
     // ============================================================
     // 🔥 新增步骤 B: 写入成功后，广播事件
@@ -1082,6 +1103,12 @@ export async function saveStatusToMessage(
       console.warn("[Anima] 广播过程出错:", e);
     }
     // ============================================================
+    if (effect) {
+      if (!effect.current()) return false;
+      await syncStatusToWorldBook(null, true, effect);
+      await effect.check();
+      return ownsChat() && effect.current();
+    }
     // 2. 写入占位符到消息内容
     let targetMsgs = window.TavernHelper.getChatMessages(msgId);
 
@@ -1106,7 +1133,7 @@ export async function saveStatusToMessage(
       let cleanContent = originalContent
         .replace(/{{ANIMA_STATUS::\d+}}/g, "")
         .trimEnd();
-      let newContent = cleanContent + MACRO_TAG;
+      const newContent = cleanContent + MACRO_TAG;
 
       // 2. 核心判断：文本是否真的变了？
       // 如果 Tag 本来就在，newContent 会等于 originalContent
@@ -1141,15 +1168,18 @@ export async function saveStatusToMessage(
     }
 
     // 3. 同步世界书
+    if (!ownsChat()) return false;
     await syncStatusToWorldBook(null, true);
   } catch (e) {
-    console.error("[Anima Debug] 💥 写入过程发生异常:", e);
+    if (!effect?.pilot) console.error("[Anima Debug] 💥 写入过程发生异常:", e);
+    return false;
   }
 }
 
 export async function syncStatusToWorldBook(
   explicitSettings = null,
   forceCreate = false,
+  effect = null,
 ) {
   const settings = explicitSettings || getStatusSettings();
   const injectConfig = settings.injection_settings || {};
@@ -1160,7 +1190,11 @@ export async function syncStatusToWorldBook(
   const context = SillyTavern.getContext();
   if (!context.chatId) return;
 
-  let wbName = await safeGetChatWorldbookName();
+  let wbName = await safeGetChatWorldbookName(effect);
+  if (effect) {
+    await effect.check();
+    if (!effect.current()) throw Error('Status target changed');
+  }
   if (!wbName) {
     // 【核心修改点】
     // 如果没有绑定世界书，且 forceCreate 为 false，则直接“懒惰退出”
@@ -1174,6 +1208,7 @@ export async function syncStatusToWorldBook(
       "current",
       context.chatId.replace(/\.(json|jsonl)$/i, ""),
     );
+    if (effect) await effect.check();
   }
 
   const entryData = {
@@ -1197,9 +1232,14 @@ export async function syncStatusToWorldBook(
 
   const entries = await window.TavernHelper.getWorldbook(wbName);
   const existing = entries.find((e) => e.name === "[anima_status]");
+  if (effect) {
+    await effect.check();
+    if (!effect.current()) throw Error('Status target changed');
+  }
 
   if (existing) {
     await window.TavernHelper.updateWorldbookWith(wbName, (entries) => {
+      if (effect && !effect.current()) throw Error('Status target changed');
       const e = entries.find((x) => x.uid === existing.uid);
       if (e) Object.assign(e, entryData);
       return entries;
@@ -1279,8 +1319,11 @@ export async function previewStatusPayload() {
 // ==========================================
 let updateTimer = null;
 let removeUIOverlay = null;
+let finishCountdown;
 
 export function cancelStatusTimer(silent = false) {
+  finishCountdown?.(silent ? "pending" : false);
+  finishCountdown = null;
   if (updateTimer) clearTimeout(updateTimer);
   if (removeUIOverlay) removeUIOverlay();
   updateTimer = null;
@@ -1298,7 +1341,7 @@ export function cancelStatusTimer(silent = false) {
   }
 }
 
-export async function handleStatusUpdate() {
+export async function handleStatusUpdate(effect = null) {
   // 1. 清理旧状态
   cancelStatusTimer(true);
 
@@ -1347,9 +1390,12 @@ export async function handleStatusUpdate() {
   }
 
   // 4. 定义执行动作
+  const floor = Number(lastMsg.message_id);
+  const ownsTurn = captureMessageRange(() => SillyTavern.getContext(), floor, floor, { prompt: !effect });
   const executeUpdate = async () => {
     if (removeUIOverlay) removeUIOverlay();
-    await triggerStatusUpdate(lastMsg.message_id);
+    if (!ownsTurn() || (effect && (!effect.current() || effect.index !== floor))) return;
+    return triggerStatusUpdate(lastMsg.message_id, { effect, signal: effect?.signal });
   };
 
   // 5. 【核心修改】读取面板设置
@@ -1360,12 +1406,29 @@ export async function handleStatusUpdate() {
 
   // 6. 分支逻辑
   if (isPanelEnabled) {
+    if (effect?.pilot) await effect.progress("countdown");
+    if (effect) return new Promise((resolve, reject) => {
+      const abort = () => cancelStatusTimer(true);
+      const detach = () => effect.signal?.removeEventListener('abort', abort);
+      if (effect.signal?.aborted) return resolve('pending');
+      effect.signal?.addEventListener('abort', abort, { once: true });
+      finishCountdown = value => {
+        detach();
+        if (effect.pilot && value === false) effect.progress("user").then(() => resolve(false), reject);
+        else resolve(value);
+      };
+      createCountdownUI(5, () => {
+        detach();
+        finishCountdown = null;
+        executeUpdate().then(resolve, reject);
+      }, cancelStatusTimer);
+    });
     createCountdownUI(5, executeUpdate, cancelStatusTimer);
   } else {
     // B. 关闭面板 -> 立即执行 -> 不显示未同步按钮
     // 这里不派发 anima:status_updated 事件，防止 UI 瞬间显示“未同步”按钮
     // 直接执行更新，更新完后 triggerStatusUpdate 内部会派发事件，UI 会刷新并显示最新数据
-    await executeUpdate();
+    return executeUpdate();
   }
 }
 
@@ -1442,7 +1505,10 @@ function createCountdownUI(seconds, onConfirm, onCancel) {
   );
 
   removeUIOverlay = () => {
-    if (panel) panel.remove();
+    if (btnNow) btnNow.onclick = null;
+    if (btnCancel) btnCancel.onclick = null;
+    panel.remove();
+    removeUIOverlay = null;
     updateTimer = null;
   };
 
@@ -1462,6 +1528,7 @@ function createCountdownUI(seconds, onConfirm, onCancel) {
   const tick = () => {
     // 🟢【新增】僵尸检查：如果面板已经被移除了（用户点了取消或外部清理了），直接停止
     if (!document.getElementById("anima-status-countdown")) {
+      cancelStatusTimer(true);
       console.log("[Anima] 倒计时面板已消失，终止执行。");
       return;
     }
@@ -1608,49 +1675,35 @@ export function initStatusMacro() {
   }
 
   console.log("[Anima] Base Status Macro Registered.");
-  registerAnimaHidingRegex();
+  registerAnimaHidingRegex().catch(() => console.warn("[Anima] Could not register the prompt hiding rule."));
   console.log("[Anima] Status Macro Registered.");
 }
 
-function registerAnimaHidingRegex() {
-  if (!window.TavernHelper || !window.TavernHelper.updateTavernRegexesWith)
-    return;
-  const REGEX_NAME = "Anima Status Hider";
-  const REGEX_STRING = /\{\{ANIMA_(STATUS::\d+|BASE_STATUS(?:::[^}]+)?)\}\}/g
-    .source;
-  window.TavernHelper.updateTavernRegexesWith((regexes) => {
-    let existing = regexes.find((r) => r.script_name === REGEX_NAME);
-    if (existing) {
-      existing.enabled = true;
-      existing.find_regex = REGEX_STRING;
-      existing.replace_string = "";
-      existing.source.ai_output = true;
-      existing.source.user_input = true;
-      existing.destination.display = false;
-      existing.destination.prompt = true;
-    } else {
-      regexes.push({
-        id: Date.now().toString(),
-        script_name: REGEX_NAME,
-        enabled: true,
-        run_on_edit: true,
-        scope: "global",
-        find_regex: REGEX_STRING,
-        replace_string: "",
-        source: {
-          user_input: true,
-          ai_output: true,
-          slash_command: false,
-          world_info: false,
-        },
-        destination: { display: false, prompt: true },
-        min_depth: null,
-        max_depth: null,
-      });
-    }
-    return regexes;
-  });
-  console.log("[Anima] Prompt hiding regex registered.");
+// This rule only affects future prompts. TavernHelper's bulk replacement also
+// re-renders the current chat and emits CHAT_CHANGED a second later, possibly
+// initializing template variables on a *different* row during its save.
+async function registerAnimaHidingRegex() {
+  const scripts = getScriptsByType(SCRIPT_TYPES.GLOBAL);
+  if (!Array.isArray(scripts)) return;
+  const scriptName = "Anima Status Hider";
+  const index = scripts.findIndex(rule => rule?.scriptName === scriptName);
+  const previous = scripts[index];
+  const findRegex = /\{\{ANIMA_(STATUS::\d+|BASE_STATUS(?:::[^}]+)?)\}\}/g.source;
+  const required = [regex_placement.USER_INPUT, regex_placement.AI_OUTPUT];
+  const placement = Array.isArray(previous?.placement) ? previous.placement : [];
+  if (previous && !previous.disabled && previous.findRegex === findRegex && previous.replaceString === "" &&
+      previous.promptOnly && !previous.markdownOnly && required.every(value => placement.includes(value))) return;
+
+  const rule = {
+    ...(previous ?? { id: Date.now().toString(), runOnEdit: true, trimStrings: [], minDepth: null, maxDepth: null,
+      substituteRegex: substitute_find_regex.NONE }),
+    scriptName, findRegex, replaceString: "", disabled: false,
+    placement: [...new Set([...placement, ...required])],
+    markdownOnly: false, promptOnly: true,
+  };
+  const next = scripts.slice();
+  next[index < 0 ? next.length : index] = rule;
+  await saveScriptsByType(next, SCRIPT_TYPES.GLOBAL);
 }
 
 // ==========================================
@@ -1835,7 +1888,7 @@ function showStatusChangeToast(updates) {
     return;
   }
 
-  console.log("[Anima] 准备显示变更通知:", updates);
+  console.log("[Anima] 准备显示变更通知");
 
   const changes = [];
   // 递归处理嵌套对象，展平路径 (例如 NPC.Sam.HP)

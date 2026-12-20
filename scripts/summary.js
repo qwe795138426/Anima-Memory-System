@@ -1,3 +1,4 @@
+import { summaryPrompts } from "../config/memory_prompts.js";
 import {
   getSummarySettings,
   saveSummaryProgress,
@@ -1802,7 +1803,7 @@ async function previewSummary(startId, endId, targetIndex, titlePrefix = "") {
     let finalPreviewHtml = "";
 
     // F. 遍历构建 Prompt 链
-    for (const [index, item] of settings.summary_messages.entries()) {
+    for (const [index, item] of summaryPrompts(settings.summary_messages).entries()) {
       // =========================================================
       // 🟢 修复 1: 检查角色卡/用户设定是否启用
       // =========================================================

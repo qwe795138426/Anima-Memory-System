@@ -1,3 +1,4 @@
+import { statusPrompts } from "../config/memory_prompts.js";
 import {
   getStatusSettings,
   saveStatusSettings,
@@ -34,6 +35,12 @@ let floatingSyncPromise = null;
 let floatingSyncCancelPrompt = null;
 let floatingSyncCancelPromptClose = null;
 const FLOATING_SYNC_DRAG_THRESHOLD = 5;
+
+let pendingRefresh;
+export function cancelStatusRefresh() {
+  clearTimeout(pendingRefresh);
+  pendingRefresh = undefined;
+}
 
 export function initStatusSettings() {
   const container = document.getElementById("tab-status");
@@ -899,7 +906,9 @@ export function initStatusSettings() {
   bindGlobalEvents();
   initGCModule();
   initFloatingSyncButton();
-  setTimeout(() => {
+  cancelStatusRefresh();
+  pendingRefresh = setTimeout(() => {
+    pendingRefresh = undefined;
     refreshStatusPanel();
   }, 500);
 }
@@ -2641,9 +2650,9 @@ function initZodModule() {
         $log.scrollTop($log[0].scrollHeight);
       };
 
-      const z = window.z;
+      const z = window.z ?? window.Zod?.z;
       if (!z) {
-        log("严重错误: 无法找到 window.z 对象。", "error");
+        log("严重错误: 无法加载 Zod。", "error");
         return;
       }
 
@@ -3710,7 +3719,7 @@ async function showStatusPreviewModal() {
     const result = await previewStatusPayload();
 
     // 2. 准备基础数据
-    const rules = currentSettings.prompt_rules || [];
+    const rules = statusPrompts(currentSettings.prompt_rules);
     // --- 3. 准备并清洗 Context 消息 ---
     let processedContextMsgs = [];
 

@@ -1,3 +1,4 @@
+import { summaryPrompts } from "../config/memory_prompts.js";
 import { generateText } from "./api.js";
 import {
   saveSummaryBatchToWorldbook,
@@ -7,6 +8,8 @@ import {
 } from "./worldbook_api.js";
 import {
   applyRegexRules,
+  captureChatOwner,
+  captureMessageRange,
   extractJsonResult,
   processMacros,
   getContextData,
@@ -211,7 +214,7 @@ export function processMessagesWithRegex(messages, settings) {
     const isUser = msg.is_user === true || msg.role === "user";
     const role = isUser ? "user" : "assistant";
     const msgId = msg.message_id !== undefined ? msg.message_id : -1;
-    const logPrefix = `[#${msgId}] ${msg.name} (${role}):`;
+    const logPrefix = `[#${msgId}] (${role})`;
 
     // 1. 彻底排除 User (最高优先级)
     if (exclude_user && isUser) {
@@ -274,6 +277,7 @@ export async function requestSummaryFromAPI(
   settings,
   contextMsgArray,
   currentTaskIndex = null,
+  effect = null,
 ) {
   const { charName, charDesc, userName, userPersona } = getContextData();
   const lastIdx = getLastSummarizedIndex();
@@ -283,7 +287,7 @@ export async function requestSummaryFromAPI(
   // 1. 临时数组，用于按顺序收集所有生成的原始片段 (暂不合并)
   let rawSegments = [];
 
-  for (const item of settings.summary_messages) {
+  for (const item of summaryPrompts(settings.summary_messages)) {
     // === A. 跳过未启用的条目 ===
     // 注意：prev_summaries 没有 enabled 字段，靠 count 判断，所以单独处理
     if (
@@ -372,8 +376,9 @@ export async function requestSummaryFromAPI(
     }
   }
 
-  console.log("[Anima] Merged Messages for API:", finalMessages);
+  console.log("[Anima] 总结输入条数", finalMessages.length);
 
+  if (effect) await effect.begin();
   return await generateText(finalMessages, "llm");
 }
 
@@ -404,7 +409,7 @@ export async function saveSummaryProgress(id, index) {
   if (context) {
     context.chatMetadata[getMetaKeyId()] = id;
     context.chatMetadata[getMetaKeyIndex()] = index;
-    await context.saveMetadata();
+    if (await context.saveMetadata() === false) throw new Error("总结进度未保存");
     console.log(`[Anima] Progress Updated: ID=${id}, Index=${index}`);
     const event = new CustomEvent("anima_progress_updated");
     document.dispatchEvent(event);
@@ -417,7 +422,9 @@ export async function handlePostSummary(
   index,
   settings,
   lockedChatId = null,
+  effect = null,
 ) {
+  const ownsChat = captureChatOwner(() => SillyTavern.getContext());
   const currentContextId = SillyTavern.getContext().chatId;
   if (lockedChatId && currentContextId !== lockedChatId) {
     console.log(
@@ -458,6 +465,7 @@ export async function handlePostSummary(
     // 只有当列表不为空时才提交
     if (updates.length > 0) {
       console.log(`[Anima] 正在执行增量隐藏: ${updates.length} 条消息`);
+      if (effect) await effect.check();
       await window.TavernHelper.setChatMessages(updates, {
         refresh: "affected",
       });
@@ -466,6 +474,8 @@ export async function handlePostSummary(
     }
   }
 
+  if (effect) await effect.check();
+  if (!ownsChat()) return;
   // 3. 棘轮机制 (保持不变)
   const currentLastId = getLastSummarizedId();
   if (endId > currentLastId) {
@@ -481,7 +491,7 @@ export async function handlePostSummary(
  * 获取或初始化叙事时间 (Narrative Time)
  * 优先级: 1. API获取文件真实创建时间 -> 2. Metadata缓存 -> 3. 文件名正则解析 -> 4. 当前时间兜底
  */
-export async function getOrInitNarrativeTime() {
+export async function getOrInitNarrativeTime(effect = null) {
   const context = SillyTavern.getContext();
   if (!context) return Date.now();
 
@@ -533,6 +543,7 @@ export async function getOrInitNarrativeTime() {
             // ⚡ 核心修复：如果 API 获取的真实时间与 Metadata 记录的不一致，强行同步修正 Metadata
             if (metadata.anima_narrative_time !== apiTime) {
               if (context.chatMetadata) {
+                if (effect) await effect.check();
                 context.chatMetadata.anima_narrative_time = apiTime;
                 if (context.saveMetadata) await context.saveMetadata();
               }
@@ -610,6 +621,7 @@ export async function getOrInitNarrativeTime() {
 
   // 将降级获取到的时间写入 Metadata 持久化
   if (context.chatMetadata) {
+    if (effect) await effect.check();
     context.chatMetadata.anima_narrative_time = finalTime;
     if (context.saveMetadata) await context.saveMetadata();
     console.log("[Anima] 降级 Narrative Time 已固化到 Metadata");
@@ -625,6 +637,7 @@ export async function runSummarizationTask({
   force = false,
   customRange = null,
   manualIndex = null,
+  effect = null,
 } = {}) {
   const settings = getSummarySettings();
 
@@ -636,9 +649,21 @@ export async function runSummarizationTask({
 
   // 🛑 2. 配置检查
   if (!force && !settings.auto_run) return;
+  // Settings saves also request an automatic check. On supported hosts a
+  // refusal is final, even when this call didn't originate from a timer.
+  if (!force && !customRange && !effect) {
+    const ctx = SillyTavern.getContext();
+    if (ctx.schedulePluginEffects && !ctx.groupId) {
+      ctx.schedulePluginEffects(ctx.chat?.at(-1), ["anima.summary"]);
+      return;
+    }
+  }
 
   // 🔒 3. 锁定 Chat ID (关键：防止切窗后 ID 变化)
-  const currentChatId = SillyTavern.getContext().chatId;
+  const getContext = () => SillyTavern.getContext();
+  const owner = captureChatOwner(getContext);
+  const ownsChat = () => owner() && (!effect || effect.current());
+  const currentChatId = getContext().chatId;
   if (!currentChatId) return;
 
   // 🔒 4. 上锁
@@ -657,6 +682,7 @@ export async function runSummarizationTask({
       // 2. 读取世界书里的最新进度 (使用 currentChatId 确保读对文件)
       // 注意：请确保文件头已 import { getLatestSummaryInfo } from "./worldbook_api.js"
       const wbInfo = await getLatestSummaryInfo(currentChatId);
+      if (!ownsChat()) return;
 
       // 3. 如果世界书 (wbInfo) 比 Metadata (currentMetaId) 更新
       if (wbInfo && wbInfo.maxEndId > currentMetaId) {
@@ -665,7 +691,9 @@ export async function runSummarizationTask({
         );
 
         // A. 更新 Metadata 指针
+        if (effect) await effect.begin();
         await saveSummaryProgress(wbInfo.maxEndId, wbInfo.maxBatchId);
+        if (!ownsChat()) return;
 
         // B. 执行 UI 补发隐藏
         // 注意：这里不传 currentChatId，因为现在肯定是在当前窗口，必须强制执行 UI 更新
@@ -674,7 +702,8 @@ export async function runSummarizationTask({
           wbInfo.maxEndId,
           wbInfo.maxBatchId,
           settings,
-          // 这里的 lockedChatId 留空/null，表示强制执行 UI 更新
+          currentChatId,
+          effect,
         );
 
         if (window.toastr)
@@ -688,6 +717,7 @@ export async function runSummarizationTask({
     // (保持你的代码原样，未做删减)
     // =======================================================
     let lastSummarizedId = getLastSummarizedId();
+    if (!ownsChat()) return;
     if (lastSummarizedId === -1 && !customRange) {
       try {
         const hiddenMsgs = window.TavernHelper.getChatMessages(
@@ -703,6 +733,7 @@ export async function runSummarizationTask({
             `[Anima] Auto-Sync (Legacy): Detected hidden messages up to ${maxHiddenId}. Syncing pointer...`,
           );
 
+          if (effect) await effect.begin();
           await saveSummaryProgress(maxHiddenId, reservedIndex);
           // 更新局部变量，确保下方循环能读到最新值
           lastSummarizedId = maxHiddenId;
@@ -713,6 +744,7 @@ export async function runSummarizationTask({
             );
         }
       } catch (e) {
+        if (effect) throw e;
         console.error("[Anima] Auto-Sync check failed:", e);
       }
     }
@@ -723,6 +755,7 @@ export async function runSummarizationTask({
     let keepRunning = true;
 
     while (keepRunning) {
+      if (!ownsChat()) return;
       // A. 每次循环开头，重新读取最新的进度
       lastSummarizedId = getLastSummarizedId();
 
@@ -817,6 +850,7 @@ export async function runSummarizationTask({
       // C. 冲突检测
       if (force && customRange) {
         const conflict = await getIndexConflictInfo(finalIndex);
+        if (!ownsChat()) return;
         if (conflict) {
           const confirmMsg = `⚠️ 序号 [#${finalIndex}] 已存在于世界书条目 [${conflict.entryName}] 中。\n如果继续，将会覆盖原总结的内容，是否继续？`;
           if (!confirm(confirmMsg)) return;
@@ -829,6 +863,8 @@ export async function runSummarizationTask({
         );
       }
 
+      const ownsRange = captureMessageRange(getContext, Number(startId), Number(targetEndId));
+      if (!ownsRange() || getContext().chat.slice(startId, Number(targetEndId) + 1).some(m => m.extra?.background_draft)) return;
       // D. 获取消息
       const msgs = window.TavernHelper.getChatMessages(
         `${startId}-${targetEndId}`,
@@ -849,12 +885,14 @@ export async function runSummarizationTask({
         );
         // 🟢 这里也要传入 currentChatId 吗？
         // 建议传入，虽然是跳过API，但如果用户切走了，我们也不希望乱改 UI
+        if (effect) await effect.begin();
         await handlePostSummary(
           startId,
           targetEndId,
           finalIndex,
           settings,
           currentChatId, // <--- 传入锁定的 ID
+          effect,
         );
         continue;
       }
@@ -862,14 +900,18 @@ export async function runSummarizationTask({
       let summaryBatch = [];
 
       // F. API 请求
+      await effect?.beginRange?.(startId, targetEndId);
       const rawResult = await requestSummaryFromAPI(
         settings,
         contextMsgArray,
         finalIndex,
+        effect,
       );
+      if (effect) await effect.check();
+      if (!ownsRange()) return;
       if (!rawResult) throw new Error("API 返回为空");
 
-      console.log("[Anima] Raw Model Output:", rawResult);
+      console.log("[Anima] 已收到总结响应");
 
       // ✨✨ 1. 优先提取 dict_updates 并执行更新 (互不干扰)
       const dictUpdates = extractDictUpdates(rawResult);
@@ -999,31 +1041,15 @@ export async function runSummarizationTask({
         (s) => s.content && s.content.trim() !== "",
       );
       if (summaryBatch.length === 0) {
-        console.warn("[Anima Error Debug] Raw Result:", rawResult); // 依然在控制台留底
-
-        // 截取前 500 个字符，防止内容过长导致弹窗溢出
-        let debugSnippet = "";
-        if (typeof rawResult === "string") {
-          debugSnippet = rawResult.slice(0, 500);
-        } else {
-          // 如果是对象，转字符串
-          try {
-            debugSnippet = JSON.stringify(rawResult).slice(0, 500);
-          } catch (e) {
-            debugSnippet = "无法序列化的对象";
-          }
-        }
-
-        // 抛出带内容的错误，这样 catch 块就能捕获到了
-        throw new Error(
-          `解析失败(空内容)。API返回片段:\n\n${debugSnippet}\n\n(请检查格式是否为合法JSON)`,
-        );
+        throw new Error("解析失败，请检查总结返回格式");
       }
 
       // =======================================================
       // 🟢 修改点 1: 存入世界书，传入 currentChatId
       // =======================================================
       // 确保写入的是任务开始时锁定的那个聊天文件
+      if (effect) await effect.check();
+      if (!ownsRange()) return;
       await saveSummaryBatchToWorldbook(
         summaryBatch,
         finalIndex,
@@ -1031,9 +1057,13 @@ export async function runSummarizationTask({
         targetEndId,
         settings,
         currentChatId, // <--- ✨✨✨ 传入锁定的 ID
+        null,
+        effect,
       );
 
       // =======================================================
+      if (effect) await effect.check();
+      if (!ownsRange()) return;
       // 🟢 修改点 2: 保存进度，传入 currentChatId
       // =======================================================
       // 如果用户切走了窗口，handlePostSummary 内部会拦截 UI 操作
@@ -1043,24 +1073,28 @@ export async function runSummarizationTask({
         finalIndex,
         settings,
         currentChatId, // <--- ✨✨✨ 传入锁定的 ID
+        effect,
       );
 
+      await effect?.finishRange?.();
       console.log(`[Anima] 批次 #${finalIndex} 完成。检查是否有更多待处理...`);
 
       if (window.toastr) {
         // 使用 success 样式表示成功，提示用户该序号已保存
         toastr.success(`Anima: 总结 #${finalIndex} 已成功存入世界书`);
       }
+      if (!ownsChat()) return;
       document.dispatchEvent(new CustomEvent("anima_summary_written"));
 
       await new Promise((r) => setTimeout(r, 1000));
     }
+    return true;
   } catch (err) {
-    console.error("[Anima Error]", err);
+    console.error("[Anima] 自动化总结未完成");
     if (err.message.includes("API返回片段")) {
       alert("Anima 错误: " + err.message);
     } else if (window.toastr) {
-      toastr.error("自动化总结出错: " + err.message);
+      toastr.error("自动化总结未完成，请核对回执、用量及返回格式。");
     }
   } finally {
     setTimeout(() => {

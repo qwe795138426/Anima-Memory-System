@@ -9,6 +9,10 @@ function setup() {
   const timers = new Set();
   const ctx = { chatId: 'new', chat: [{ is_user: false }] };
   const env = {
+    document: { addEventListener() {} }, subscriptions: [], stopped: false,
+    listen: (name, cb) => events[name] = cb,
+    later: (...args) => env.setTimeout(...args), clearLater: fn => env.clearTimeout(fn),
+    cancelStatusRefresh() {}, cancelRagDiscovery() {},
     context: { eventSource: { on: (name, cb) => events[name] = cb } },
     SillyTavern: { getContext: () => ctx },
     window: { TavernHelper: { getWorldbookNames: () => [] } },

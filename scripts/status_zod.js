@@ -6,7 +6,7 @@ import { createRenderContext, getContextData } from "./utils.js";
  */
 export function validateStatusData(newData, oldData) {
   // 1. 获取全局库 (延迟获取，防止加载顺序问题)
-  const z = window.z;
+  const z = window.z ?? window.Zod?.z;
   const _ = window._;
 
   if (!z || !_) {
@@ -20,7 +20,7 @@ export function validateStatusData(newData, oldData) {
   // 如果没配置任何规则，直接放行
   if (!zodConfig.mode) return newData;
 
-  console.log(`[Anima Zod] 开始校验... 模式: ${zodConfig.mode}`);
+  console.log("[Anima Zod] 开始校验");
 
   try {
     // ===============================================
@@ -102,9 +102,7 @@ function validateWithUI(newData, oldData, rules, z, _) {
         const diff = finalValue - previousValue;
 
         if (Math.abs(diff) > maxDelta) {
-          console.warn(
-            `[Anima Zod] ${path} 幅度修正: 原始变动 ${diff}, 限制 ${maxDelta}`,
-          );
+          console.warn("[Anima Zod] 已限制变化幅度");
           const clampedDiff = diff > 0 ? maxDelta : -maxDelta;
           finalValue = previousValue + clampedDiff;
         }
@@ -121,9 +119,7 @@ function validateWithUI(newData, oldData, rules, z, _) {
         const maxVal = hasMax ? Number(rule.max) : Infinity;
 
         if (finalValue < minVal || finalValue > maxVal) {
-          console.warn(
-            `[Anima Zod] ${path} 边界修正: 原始 ${finalValue}, 限制 [${minVal}, ${maxVal}]`,
-          );
+          console.warn("[Anima Zod] 已限制数值范围");
           finalValue = _.clamp(finalValue, minVal, maxVal);
         }
       }
@@ -176,6 +172,11 @@ function validateWithUI(newData, oldData, rules, z, _) {
     }
   });
 
+  // createRenderContext 浅拷贝顶层，根字段的修正不会随嵌套引用自动写回。
+  // 只同步已有数据字段，避免把渲染别名存到消息里。
+  for (const key of Object.keys(result)) {
+    if (key !== "_user" && key !== "_char") result[key] = contextResult[key];
+  }
   return result;
 }
 
@@ -300,8 +301,9 @@ export function createAutoNumberSchema(path, options, oldData, _) {
     return finalVal;
   };
 
-  return window.z.preprocess(
+  const z = window.z ?? window.Zod?.z;
+  return z.preprocess(
     preprocessor,
-    window.z.number().transform(transformer),
+    z.number().transform(transformer),
   );
 }

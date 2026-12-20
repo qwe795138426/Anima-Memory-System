@@ -3,6 +3,7 @@ import { uploadKnowledgeBase } from "./knowledge_logic.js";
 import { getLastRetrievalPayload } from "./rag_logic.js";
 import { getAnimaConfig } from "./api.js";
 import { syncRagSettingsToWorldbook } from "./worldbook_api.js";
+import { bindBm25Action, createSlicePager, matchedTerms, renderIndexTags } from "./bm25_management.js";
 
 export function showKbModal(title, html) {
   $("#anima-kb-modal-title").text(title);
@@ -125,7 +126,15 @@ async function saveCharKbSettings(libsConfig) {
 // ==========================================
 // 🌐 后端数据获取与合并逻辑
 // ==========================================
+let pendingList;
+export function cancelKbList() {
+  const list = pendingList;
+  pendingList = undefined;
+  list?.forEach(request => request.abort());
+}
+
 export async function loadAndRenderKbList() {
+  cancelKbList();
   const $list = $("#kb_management_list");
   if (!$list.length) return;
   $list.html(
@@ -136,18 +145,15 @@ export async function loadAndRenderKbList() {
   let bm25Libs = [];
 
   try {
+    const requests = pendingList = [];
+    const fetchList = url => new Promise(resolve => {
+      requests.push($.ajax({ url, type: 'GET', dataType: 'json', success: resolve, error: () => resolve([]) }));
+    });
     const [vectorRes, bm25Res] = await Promise.all([
-      $.ajax({
-        url: "/api/plugins/anima-rag/list",
-        type: "GET",
-        dataType: "json",
-      }).catch(() => []),
-      $.ajax({
-        url: "/api/plugins/anima-rag/bm25/list",
-        type: "GET",
-        dataType: "json",
-      }).catch(() => []),
+      fetchList('/api/plugins/anima-rag/list'), fetchList('/api/plugins/anima-rag/bm25/list'),
     ]);
+    if (requests !== pendingList) return;
+    pendingList = undefined;
     vectorLibs = (vectorRes || []).filter((name) => name.startsWith("kb_"));
     bm25Libs = (bm25Res || []).filter((name) => name.startsWith("kb_"));
   } catch (e) {
@@ -956,49 +962,10 @@ function bindKnowledgeEvents(dictionaries) {
               item.doc_name || item._source_collection || "Unknown";
             const displayScore = `Score: ${typeof item.score === "number" ? item.score.toFixed(4) : item.score}`;
 
-            let matchInfoHtml = "";
-            if (isBm25) {
-              const filterNoise = (termsArray) => {
-                const uiStopWords = new Set([
-                  "放",
-                  "回",
-                  "问",
-                  "手",
-                  "耳",
-                  "后",
-                  "还",
-                  "去",
-                  "来",
-                  "像",
-                  "般",
-                  "为",
-                  "内",
-                ]);
-                return termsArray
-                  .filter((t) => {
-                    const cleanT = t.trim();
-                    if (!cleanT) return false;
-                    if (cleanT.length === 1 && /[a-zA-Z0-9]/.test(cleanT))
-                      return false;
-                    if (!/[\u4e00-\u9fa5a-zA-Z]/.test(cleanT)) return false;
-                    if (uiStopWords.has(cleanT)) return false;
-                    return true;
-                  })
-                  .join(", ");
-              };
-
-              if (item.match && typeof item.match === "object") {
-                const matchedTerms = filterNoise(Object.keys(item.match));
-                if (matchedTerms) {
-                  matchInfoHtml = `<div style="font-size:11px; color:${colorHex}; margin-bottom:6px; background: ${colorRgba}; padding: 4px 6px; border-radius: 4px; border: 1px dashed ${colorHex}40;">🎯 <b>命中核心词:</b> ${escapeHtml(matchedTerms)}</div>`;
-                }
-              } else if (item.terms && Array.isArray(item.terms)) {
-                const matchedTerms = filterNoise(item.terms);
-                if (matchedTerms) {
-                  matchInfoHtml = `<div style="font-size:11px; color:${colorHex}; margin-bottom:6px; background: ${colorRgba}; padding: 4px 6px; border-radius: 4px; border: 1px dashed ${colorHex}40;">🎯 <b>命中核心词:</b> ${escapeHtml(matchedTerms)}</div>`;
-                }
-              }
-            }
+            const terms = isBm25 ? matchedTerms(item) : "";
+            const matchInfoHtml = terms
+              ? `<div style="font-size:11px; color:${colorHex}; margin-bottom:6px; background: ${colorRgba}; padding: 4px 6px; border-radius: 4px; border: 1px dashed ${colorHex}40;">🎯 <b>命中核心词:</b> ${escapeHtml(terms)}</div>`
+              : "";
 
             return `
             <div class="anima-preview-block" style="border:1px solid ${colorHex}; margin-bottom:8px; border-radius:4px; overflow:hidden;">
@@ -1143,44 +1110,23 @@ function bindKnowledgeEvents(dictionaries) {
 
     showKbModal(`构建 BM25: ${escapeHtml(kbName)}`, modalHtml);
 
-    $("#btn_modal_confirm_bm25")
-      .off("click")
-      .on("click", async () => {
-        const selectedDict = $("#modal_bm25_dict_select").val();
-        $("#anima-kb-modal").addClass("hidden");
-
-        // ✨ 修改点 1：使用新的对象格式保存，并在此刻立刻洗白 dirty 状态
-        kbSettings.dict_mapping[kbName] = { dict: selectedDict, dirty: false };
-        saveGlobalSettings();
-
-        // 2. 获取真实的词典数据
-        const dictContent = globalBm25.custom_dicts[selectedDict]?.words || [];
-
-        try {
-          const res = await $.ajax({
-            url: "/api/plugins/anima-rag/bm25/rebuild_collection",
-            type: "POST",
-            contentType: "application/json",
-            data: JSON.stringify({
-              collectionId: kbName,
-              bm25Config: { enabled: true, dictionary: dictContent },
-            }),
-          });
-
-          if (res.success) {
-            toastr.success(
-              `BM25 库构建完毕！提取并写入了 ${res.count} 条记录。`,
-            );
-            if (toggleCheckbox) toggleCheckbox.prop("checked", true);
-            loadAndRenderKbList(); // 刷新 UI，消除黄三角
-          }
-        } catch (err) {
-          toastr.error(
-            "构建失败：" + (err.responseJSON?.message || err.message),
-          );
-          if (toggleCheckbox) toggleCheckbox.prop("checked", false);
-        }
-      });
+    bindBm25Action($("#anima-kb-modal-body"), "#btn_modal_confirm_bm25", "rebuild", () => {
+      const selectedDict = $("#modal_bm25_dict_select").val();
+      $("#anima-kb-modal").addClass("hidden");
+      return {
+        name: kbName,
+        mapping: kbSettings.dict_mapping,
+        dictionary: selectedDict,
+        config: () => ({ enabled: true, dictionary: globalBm25.custom_dicts[selectedDict]?.words || [] }),
+        onSuccess({ count }) {
+          saveGlobalSettings();
+          toastr.success(`BM25 库构建完毕！提取并写入了 ${count} 条记录。`);
+          toggleCheckbox?.prop("checked", true);
+          return loadAndRenderKbList();
+        },
+        onFailure: () => toggleCheckbox?.prop("checked", false),
+      };
+    });
   };
 
   // === 绑定 1：滑块拦截 ===
@@ -1286,26 +1232,16 @@ function bindKnowledgeEvents(dictionaries) {
   });
 
   // === 绑定 3：各自的物理删除 ===
-  $container.on("click", ".btn-del-bm25", async function () {
-    const kbName = $(this).data("name");
-    if (
-      !confirm(
-        `确定要彻底删除 [${kbName}] 的 BM25 检索数据吗？\n(向量库将保留)`,
-      )
-    )
-      return;
-    try {
-      await $.ajax({
-        url: "/api/plugins/anima-rag/bm25/delete_single",
-        type: "POST",
-        contentType: "application/json",
-        data: JSON.stringify({ libName: kbName }),
-      });
-      toastr.success("BM25库已物理删除");
-      loadAndRenderKbList();
-    } catch (e) {
-      toastr.error("删除失败");
-    }
+  bindBm25Action($container, ".btn-del-bm25", "delete", $button => {
+    const name = $button.data("name");
+    return {
+      name,
+      confirmation: `确定要彻底删除 [${name}] 的 BM25 检索数据吗？\n(向量库将保留)`,
+      onSuccess() {
+        toastr.success("BM25库已物理删除");
+        return loadAndRenderKbList();
+      },
+    };
   });
 
   $container.on("click", ".btn-del-vector", async function () {
@@ -1421,73 +1357,17 @@ function bindKnowledgeEvents(dictionaries) {
 
       const $modalBody = $("#anima-kb-modal-body");
 
-      // ================= 新增：分页状态变量 =================
-      let currentKbPage = 1;
-      const KB_SLICES_PER_PAGE = 20;
-      let allKbSlices = [];
       let currentDictData = { words: [] };
-
-      // ================= 新增：单页渲染逻辑 =================
-      const renderKbSlicePage = () => {
-        const totalItems = allKbSlices.length;
-        const totalPages = Math.max(
-          1,
-          Math.ceil(totalItems / KB_SLICES_PER_PAGE),
-        );
-
-        // 越界保护
-        if (currentKbPage > totalPages) currentKbPage = totalPages;
-        if (currentKbPage < 1) currentKbPage = 1;
-
-        if (totalItems === 0) {
-          $modalBody
-            .find("#kb_slice_list_container")
-            .html(
-              `<div style="padding:20px; text-align:center; color:#aaa;">该知识库暂无切片数据或已损坏</div>`,
-            );
-          return;
-        }
-
-        const startIndex = (currentKbPage - 1) * KB_SLICES_PER_PAGE;
-        const endIndex = startIndex + KB_SLICES_PER_PAGE;
-        const pageItems = allKbSlices.slice(startIndex, endIndex);
-
-        const rowsHtml = pageItems
+      const renderKbSlicePage = createSlicePager($modalBody, "kb", (pageItems, startIndex) => {
+        return pageItems
           .map((item, idx) => {
             // 注意：因为分页了，所以需要计算在全局中的绝对索引，如果 item 没带的话
             const absoluteIdx = startIndex + idx;
             const text = item.text || "";
-            const chunkIndex = item.metadata?.chunk_index ?? absoluteIdx;
+            const chunkIndex = escapeHtml(item.metadata?.chunk_index ?? absoluteIdx);
             const docName = item.metadata?.doc_name || "未知来源";
 
-            // 计算命中的索引词
-            let finalIndexWords = [];
-            (currentDictData.words || []).forEach((rule) => {
-              const triggers = (rule.trigger || "")
-                .split(/[,，]/)
-                .map((t) => t.trim())
-                .filter(Boolean);
-              const actualTriggers =
-                triggers.length > 0 ? triggers : [(rule.index || "").trim()];
-
-              const hasTrigger = actualTriggers.some((trig) =>
-                text.includes(trig),
-              );
-              if (hasTrigger && rule.index) {
-                finalIndexWords.push(rule.index.trim());
-              }
-            });
-            finalIndexWords = [...new Set(finalIndexWords)].filter(Boolean);
-
-            const tagsHtml =
-              finalIndexWords.length > 0
-                ? finalIndexWords
-                    .map(
-                      (t) =>
-                        `<span class="anima-tag-badge" style="border-color:#3b82f6; color:#60a5fa;">${escapeHtml(t)}</span>`,
-                    )
-                    .join("")
-                : `<span style="color:#666;">(无匹配索引词)</span>`;
+            const tagsHtml = renderIndexTags(text, currentDictData.words, "kb");
 
             // 简略内容处理 (剔除换行，截断长度)
             const cleanText = text.replace(/[\r\n]+/g, " ").trim();
@@ -1520,18 +1400,7 @@ function bindKnowledgeEvents(dictionaries) {
                 </div>`;
           })
           .join("");
-
-        const paginationHtml = `
-          <div class="kb-pagination" style="padding-top: 10px; border-top: 1px dashed rgba(255,255,255,0.1); margin-bottom: 10px; display: flex; justify-content: center; align-items: center;">
-              <button id="btn_kb_modal_prev_page" class="anima-btn secondary small" ${currentKbPage === 1 ? "disabled" : ""}><i class="fa-solid fa-chevron-left"></i></button>
-              <span style="margin: 0 10px; font-size: 12px; color: #888;">第 ${currentKbPage} / ${totalPages} 页</span>
-              <button id="btn_kb_modal_next_page" class="anima-btn secondary small" ${currentKbPage === totalPages ? "disabled" : ""}><i class="fa-solid fa-chevron-right"></i></button>
-          </div>`;
-
-        $modalBody
-          .find("#kb_slice_list_container")
-          .html(rowsHtml + paginationHtml);
-      };
+      });
 
       // 4. 数据拉取逻辑
       const loadAndRenderSlices = async () => {
@@ -1582,11 +1451,9 @@ function bindKnowledgeEvents(dictionaries) {
             data: JSON.stringify({ collectionId: selectedKb }),
           });
 
-          allKbSlices = res.items || [];
-          $modalBody.find("#modal_kb_total").text(allKbSlices.length);
-          currentKbPage = 1; // 切换下拉框时重置页码
-
-          renderKbSlicePage();
+          const slices = res.items || [];
+          $modalBody.find("#modal_kb_total").text(slices.length);
+          renderKbSlicePage(slices);
         } catch (err) {
           $modalBody
             .find("#kb_slice_list_container")
@@ -1600,51 +1467,10 @@ function bindKnowledgeEvents(dictionaries) {
       $modalBody.find("#modal_kb_select").on("change", loadAndRenderSlices);
       $modalBody.find("#btn_modal_kb_refresh").on("click", loadAndRenderSlices);
 
-      // 新增：翻页事件
-      $modalBody
-        .off("click", "#btn_kb_modal_prev_page")
-        .on("click", "#btn_kb_modal_prev_page", function () {
-          currentKbPage--;
-          renderKbSlicePage();
-        });
-
-      $modalBody
-        .off("click", "#btn_kb_modal_next_page")
-        .on("click", "#btn_kb_modal_next_page", function () {
-          currentKbPage++;
-          renderKbSlicePage();
-        });
-
-      $modalBody
-        .off("click", ".toggle-content-area")
-        .on("click", ".toggle-content-area", function (e) {
-          const $row = $(this).closest(".slice-sync-row");
-          const $content = $row.find(".anima-history-content");
-          const $icon = $(this).find(".toggle-icon");
-          if ($content.is(":visible")) {
-            $content.slideUp(150);
-            $icon.css("transform", "rotate(0deg)");
-          } else {
-            $content.slideDown(150);
-            $icon.css("transform", "rotate(90deg)");
-          }
-        });
-
       // 初始化第一次渲染
       await loadAndRenderSlices();
     });
-  // === 监听 SillyTavern 的聊天/角色切换事件，自动刷新知识库列表状态 ===
-  const STContext =
-    typeof SillyTavern !== "undefined" ? SillyTavern.getContext() : null;
-  if (STContext && STContext.eventSource && STContext.event_types) {
-    STContext.eventSource.on(STContext.event_types.CHAT_CHANGED, () => {
-      // 当页面加载完成选中了角色，或者用户手动切换角色时，自动重新渲染列表
-      // loadAndRenderKbList 内部会调用 getCharKbSettings() 获取最新状态并勾选开关
-      if ($("#kb_management_list").length > 0) {
-        loadAndRenderKbList();
-      }
-    });
-  }
+  // The automation lifecycle owns the chat change subscription.
 }
 
 // === 编辑弹窗 UI (包含手风琴和重建功能) ===

@@ -18,6 +18,7 @@ import { RegexListComponent, getRegexModalHTML } from "./regex_ui.js";
 import { markAllBm25Unsynced } from "./worldbook_api.js";
 import { getLastRetrievalPayload } from "./rag_logic.js";
 import { loadAndRenderKbList } from "./knowledge.js";
+import { bindBm25Action, createSlicePager, matchedTerms, rebuildBm25Collection, renderIndexTags } from "./bm25_management.js";
 
 // 获取当前聊天对应的安全 BM25 库名
 function getCurrentBm25LibName() {
@@ -203,6 +204,8 @@ function renderWordsList() {
   $("#btn_bm25_prev_page").prop("disabled", currentDictPage === 1);
   $("#btn_bm25_next_page").prop("disabled", currentDictPage === totalPages);
 }
+
+export let refreshBm25Bindings;
 
 export function initBm25Settings() {
   const container = document.getElementById("tab-bm25");
@@ -1235,149 +1238,60 @@ function bindBm25Events() {
       // 渲染弹窗
       showBm25Modal("管理全部 BM25 库", modalContent);
 
-      // ================= 彻底删除按钮事件 =================
-      $("#anima-bm25-modal-body")
-        .off("click", ".btn-del-modal-lib")
-        .on("click", ".btn-del-modal-lib", async function () {
-          const $row = $(this).closest(".bm25-modal-row");
-          const libName = $row.find(".modal-lib-name").attr("data-libname");
-
-          if (
-            !confirm(
-              `⚠️ 确定要彻底删除底层 BM25 库 [${libName}] 吗？\n删除后该库将从硬盘彻底抹除，不可恢复！`,
-            )
-          )
-            return;
-
-          try {
-            const delRes = await $.ajax({
-              url: "/api/plugins/anima-rag/bm25/delete_single",
-              type: "POST",
-              contentType: "application/json",
-              data: JSON.stringify({ libName }),
-              dataType: "json",
-            });
-
-            if (delRes.success) {
-              $row.fadeOut(300, function () {
-                $(this).remove();
-              });
-              toastr.success(`库 [${libName}] 已彻底删除`);
-
-              const charSettings = getCharBm25Settings();
-              if (charSettings.libs) {
-                const newLibs = charSettings.libs.filter(
-                  (l) => l.name !== libName,
-                );
-                if (newLibs.length !== charSettings.libs.length) {
-                  await saveCharBm25Settings({ libs: newLibs });
-                  refreshLibsUI(newLibs);
-                }
-              }
-            } else {
-              toastr.error("删除失败: " + delRes.message);
+      const $body = $("#anima-bm25-modal-body");
+      bindBm25Action($body, ".btn-del-modal-lib", "delete", $button => {
+        const $row = $button.closest(".bm25-modal-row");
+        const libName = $row.find(".modal-lib-name").attr("data-libname");
+        return {
+          name: libName,
+          confirmation: `⚠️ 确定要彻底删除底层 BM25 库 [${libName}] 吗？\n删除后该库将从硬盘彻底抹除，不可恢复！`,
+          async onSuccess() {
+            $row.fadeOut(300, function () { $(this).remove(); });
+            toastr.success(`库 [${libName}] 已彻底删除`);
+            const libs = getCharBm25Settings().libs || [];
+            const remaining = libs.filter(lib => lib.name !== libName);
+            if (remaining.length !== libs.length) {
+              await saveCharBm25Settings({ libs: remaining });
+              refreshLibsUI(remaining);
             }
-          } catch (e) {
-            toastr.error("请求后端删除异常，请检查控制台");
-            console.error(e);
-          }
-        });
+          },
+        };
+      });
 
-      // ================= 重建按钮事件 =================
-      $("#anima-bm25-modal-body")
-        .off("click", ".btn-rebuild-modal-lib")
-        .on("click", ".btn-rebuild-modal-lib", async function () {
-          console.log("[Anima BM25 Debug] ⚡ 重建按钮被点击！");
-          const $btn = $(this);
-          const $row = $btn.closest(".bm25-modal-row");
+      bindBm25Action($body, ".btn-rebuild-modal-lib", "rebuild", $button => {
+        const $row = $button.closest(".bm25-modal-row");
+        const libName = $row.find(".modal-lib-name").attr("data-libname");
+        const selectedDict = $row.find(".modal-lib-dict-select").val();
+        return {
+          name: libName,
+          mapping: globalSettings.dict_mapping,
+          dictionary: selectedDict,
+          confirmation: `⚠️ 确定要清空并重建 BM25 库 [${libName}] 吗？\n将使用词典 [${selectedDict}] 重新分词构建。`,
+          config: () => getBm25BackendConfig(selectedDict),
+          async onSuccess({ count }) {
+            toastr.success(`BM25 库 [${libName}] 重建完成！共写入 ${count} 条数据。`);
+            saveGlobalSettings();
 
-          // 剔除徽章文字，拿纯净的库名
-          const libName = $row.find(".modal-lib-name").attr("data-libname");
-
-          // ✨ 核心修改：直接从这一行的下拉框里实时获取选中的词典名！
-          const selectedDict = $row.find(".modal-lib-dict-select").val();
-
-          if (
-            !confirm(
-              `⚠️ 确定要清空并重建 BM25 库 [${libName}] 吗？\n将使用词典 [${selectedDict}] 重新分词构建。`,
-            )
-          )
-            return;
-
-          const originalHtml = $btn.html();
-          $btn
-            .prop("disabled", true)
-            .html('<i class="fa-solid fa-spinner fa-spin"></i>');
-
-          try {
-            const bm25Config = getBm25BackendConfig(selectedDict);
-
-            const res = await $.ajax({
-              url: "/api/plugins/anima-rag/bm25/rebuild_collection",
-              type: "POST",
-              contentType: "application/json",
-              data: JSON.stringify({
-                collectionId: libName,
-                bm25Config: bm25Config,
-              }),
-              dataType: "json",
-            });
-
-            if (res.success) {
-              toastr.success(
-                `BM25 库 [${libName}] 重建完成！共写入 ${res.count} 条数据。`,
+            const $nameDiv = $row.find(".modal-lib-name");
+            if (libName === getCurrentBm25LibName()) {
+              $nameDiv.css("color", "#34d399");
+              $nameDiv.html(
+                `${escapeHtml(libName)}<span style="margin-left: 5px; font-size: 10px; background: rgba(52, 211, 153, 0.2); border: 1px solid rgba(52, 211, 153, 0.4); color: #34d399; padding: 2px 6px; border-radius: 10px;">Current</span>`,
               );
-
-              // 1. 写回全局映射，解除 dirty 状态
-              const globalSettings = getGlobalBm25Settings();
-              if (!globalSettings.dict_mapping)
-                globalSettings.dict_mapping = {};
-              globalSettings.dict_mapping[libName] = {
-                dict: selectedDict,
-                dirty: false, // 洗白！
-              };
-              saveGlobalSettings();
-
-              const currentLibName = getCurrentBm25LibName();
-
-              // ✨ 2. 实时洗白弹窗内部当前行的 DOM 样式
-              const $nameDiv = $row.find(".modal-lib-name");
-              if (libName === currentLibName) {
-                $nameDiv.css("color", "#34d399"); // 恢复绿色
-                $nameDiv.html(
-                  `${escapeHtml(libName)}<span style="margin-left: 5px; font-size: 10px; background: rgba(52, 211, 153, 0.2); border: 1px solid rgba(52, 211, 153, 0.4); color: #34d399; padding: 2px 6px; border-radius: 10px;">Current</span>`,
-                );
-              } else {
-                $nameDiv.css("color", "#ddd"); // 恢复历史库默认灰色
-                $nameDiv.html(`${escapeHtml(libName)}`); // 抹除警告徽章
+              try {
+                const data = await getBm25SyncList();
+                const ids = (data.list || []).map(item => item.unique_id);
+                if (ids.length && libName === getCurrentBm25LibName()) await markAllBm25SyncedBatch(ids);
+              } catch (e) {
+                console.warn("[Anima BM25] 同步前端状态失败:", e);
               }
-
-              // 3. 如果重建的是当前库，还需要洗白底层的切片同步状态
-              if (libName === currentLibName) {
-                try {
-                  const data = await getBm25SyncList();
-                  const idsToMark = (data.list || []).map(
-                    (item) => item.unique_id,
-                  );
-                  if (idsToMark.length > 0)
-                    await markAllBm25SyncedBatch(idsToMark);
-                } catch (e) {
-                  console.warn("[Anima BM25] 同步前端状态失败:", e);
-                }
-              }
-
-              // ✨ 4. 无论重建哪个库，都无条件触发外部列表刷新！
-              refreshLibsUI(getCharBm25Settings().libs || []);
             } else {
-              toastr.error(`重建失败: ${res.message}`);
+              $nameDiv.css("color", "#ddd").text(libName);
             }
-          } catch (e) {
-            console.error(e);
-            toastr.error(`重建请求异常，请检查控制台`);
-          } finally {
-            $btn.prop("disabled", false).html(originalHtml);
-          }
-        });
+            refreshLibsUI(getCharBm25Settings().libs || []);
+          },
+        };
+      });
 
       // ================= 词典下拉框实时修改事件 (实时保存 + UI变黄) =================
       $("#anima-bm25-modal-body")
@@ -1496,76 +1410,22 @@ function bindBm25Events() {
       const isDictDirty =
         globalSettings.dict_mapping?.[currentLibName]?.dirty === true;
 
-      // ================= 新增：分页变量缓存 =================
-      let currentSlicePage = 1;
-      const SLICES_PER_PAGE = 20;
       let allSyncSlices = [];
-
-      // ================= 新增：单页渲染逻辑 =================
-      const renderSlicePage = () => {
-        const totalItems = allSyncSlices.length;
-        const totalPages = Math.max(1, Math.ceil(totalItems / SLICES_PER_PAGE));
-
-        // 越界保护
-        if (currentSlicePage > totalPages) currentSlicePage = totalPages;
-        if (currentSlicePage < 1) currentSlicePage = 1;
-
-        if (totalItems === 0) {
-          $("#bm25_slice_list_container").html(
-            `<div style="padding:20px; text-align:center; color:#aaa;">暂无切片记录</div>`,
-          );
-          return;
-        }
-
-        const startIndex = (currentSlicePage - 1) * SLICES_PER_PAGE;
-        const endIndex = startIndex + SLICES_PER_PAGE;
-        const pageSlices = allSyncSlices.slice(startIndex, endIndex);
-
+      const renderSliceRows = (pageSlices) => {
         // 🧠 提取词典规则，用于在前端模拟计算“真实索引词”
         const dictData = SillyTavern.getContext().extensionSettings
           ?.anima_memory_system?.bm25?.custom_dicts?.[currentDictName] || {
           words: [],
         };
 
-        const rowsHtml = pageSlices
+        return pageSlices
           .map((item) => {
             const isSynced = item.is_bm25_synced;
             const vectorBadge = isSynced
               ? `<span class="anima-tag-badge status-badge" style="background:rgba(74, 222, 128, 0.2); border-color:#22c55e; color:#4ade80; white-space:nowrap;"><i class="fa-solid fa-check"></i> 已同步</span>`
               : `<span class="anima-tag-badge status-badge" style="background:rgba(248, 113, 113, 0.2); border-color:#ef4444; color:#f87171; white-space:nowrap;"><i class="fa-solid fa-clock"></i> 待构建</span>`;
 
-            let finalIndexWords = [];
-            (dictData.words || []).forEach((rule) => {
-              const triggers = (rule.trigger || "")
-                .split(/[,，|]/)
-                .map((t) => t.trim())
-                .filter(Boolean);
-              const indexWord = (rule.index || "").trim();
-
-              const combinedTriggers = [...triggers];
-              if (indexWord && !combinedTriggers.includes(indexWord)) {
-                combinedTriggers.push(indexWord);
-              }
-
-              const hasTrigger = combinedTriggers.some((trig) =>
-                item.fullText.includes(trig),
-              );
-
-              if (hasTrigger && indexWord) {
-                finalIndexWords.push(indexWord);
-              }
-            });
-            finalIndexWords = [...new Set(finalIndexWords)].filter(Boolean);
-
-            const tagsHtml =
-              finalIndexWords.length > 0
-                ? finalIndexWords
-                    .map(
-                      (t) =>
-                        `<span class="anima-tag-badge" style="border-color:#3b82f6; color:#60a5fa;">${escapeHtml(t)}</span>`,
-                    )
-                    .join("")
-                : `<span style="color:#666;">(无匹配索引词)</span>`;
+            const tagsHtml = renderIndexTags(item.fullText || "", dictData.words, "bm25");
 
             const cleanText = (item.fullText || "")
               .split("\n")
@@ -1606,16 +1466,6 @@ function bindBm25Events() {
             </div>`;
           })
           .join("");
-
-        // 拼装分页控件
-        const paginationHtml = `
-            <div class="bm25-pagination" style="padding-top: 10px; border-top: 1px dashed rgba(255,255,255,0.1); margin-bottom: 10px;">
-                <button id="btn_slice_prev_page" class="anima-btn secondary small" ${currentSlicePage === 1 ? "disabled" : ""}><i class="fa-solid fa-chevron-left"></i></button>
-                <span id="slice_page_info" style="margin: 0 10px; font-size: 12px; color: #888;">第 ${currentSlicePage} / ${totalPages} 页</span>
-                <button id="btn_slice_next_page" class="anima-btn secondary small" ${currentSlicePage === totalPages ? "disabled" : ""}><i class="fa-solid fa-chevron-right"></i></button>
-            </div>`;
-
-        $("#bm25_slice_list_container").html(rowsHtml + paginationHtml);
       };
 
       // ================= 修改：数据拉取逻辑 =================
@@ -1631,7 +1481,7 @@ function bindBm25Events() {
         $("#bm25_sync_dict_name").text(currentDictName);
         $("#bm25_sync_total").text(allSyncSlices.length);
 
-        renderSlicePage();
+        renderSlicePage(allSyncSlices);
       };
 
       const modalHtml = `
@@ -1681,41 +1531,8 @@ function bindBm25Events() {
     `;
 
       showBm25Modal("切片构建状态", modalHtml);
+      const renderSlicePage = createSlicePager($("#anima-bm25-modal-body"), "bm25", renderSliceRows);
       await renderSyncList();
-
-      // ================= 绑定交互事件 =================
-
-      // 新增：翻页事件绑定
-      $("#anima-bm25-modal-body")
-        .off("click", "#btn_slice_prev_page")
-        .on("click", "#btn_slice_prev_page", function () {
-          currentSlicePage--;
-          renderSlicePage();
-        });
-
-      $("#anima-bm25-modal-body")
-        .off("click", "#btn_slice_next_page")
-        .on("click", "#btn_slice_next_page", function () {
-          currentSlicePage++;
-          renderSlicePage();
-        });
-
-      $("#anima-bm25-modal-body")
-        .off("click", ".toggle-content-area")
-        .on("click", ".toggle-content-area", function (e) {
-          if ($(e.target).closest(".btn-rebuild-single-slice").length > 0)
-            return;
-          const $row = $(this).closest(".slice-sync-row");
-          const $content = $row.find(".anima-history-content");
-          const $icon = $(this).find(".toggle-icon");
-          if ($content.is(":visible")) {
-            $content.slideUp(150);
-            $icon.css("transform", "rotate(0deg)");
-          } else {
-            $content.slideDown(150);
-            $icon.css("transform", "rotate(90deg)");
-          }
-        });
 
       $("#btn_bm25_sync_refresh")
         .off("click")
@@ -1929,57 +1746,11 @@ function bindBm25Events() {
               ? `<span style="background:${borderColor}; color:#fff; font-size:10px; padding:2px 6px; border-radius:10px; margin-right:6px; font-weight:bold;"><i class="fa-solid fa-bolt"></i> 意图拦截</span>`
               : "";
 
-            let matchInfoHtml = "";
-
-            // 🟢 [终极版] 前端 UI 显示过滤器
-            const filterNoise = (termsArray) => {
-              const uiStopWords = new Set([
-                "放",
-                "回",
-                "问",
-                "手",
-                "耳",
-                "后",
-                "还",
-                "去",
-                "来",
-                "像",
-                "般",
-                "为",
-                "内",
-              ]);
-
-              return termsArray
-                .filter((t) => {
-                  const cleanT = t.trim();
-                  if (!cleanT) return false;
-                  if (cleanT.length === 1 && /[a-zA-Z0-9]/.test(cleanT))
-                    return false;
-                  if (!/[\u4e00-\u9fa5a-zA-Z]/.test(cleanT)) return false;
-                  if (uiStopWords.has(cleanT)) return false;
-                  return true;
-                })
-                .join(", ");
-            };
-
-            // 渲染命中词条信息
-            if (item.match && typeof item.match === "object") {
-              const matchedTerms = filterNoise(Object.keys(item.match));
-              if (matchedTerms) {
-                const matchTitle = isIntent
-                  ? "⏱️ 意图锁定实体:"
-                  : "🎯 命中核心词:";
-                matchInfoHtml = `<div style="font-size:11px; color:${themeColor}; margin-bottom:6px; background: rgba(0,0,0, 0.2); padding: 4px 6px; border-radius: 4px; border: 1px dashed ${themeColor};"><b>${matchTitle}</b> ${escapeHtml(matchedTerms)}</div>`;
-              }
-            } else if (item.terms && Array.isArray(item.terms)) {
-              const matchedTerms = filterNoise(item.terms);
-              if (matchedTerms) {
-                const matchTitle = isIntent
-                  ? "⏱️ 意图锁定实体:"
-                  : "🎯 命中核心词:";
-                matchInfoHtml = `<div style="font-size:11px; color:${themeColor}; margin-bottom:6px; background: rgba(0,0,0, 0.2); padding: 4px 6px; border-radius: 4px; border: 1px dashed ${themeColor};"><b>${matchTitle}</b> ${escapeHtml(matchedTerms)}</div>`;
-              }
-            }
+            const terms = matchedTerms(item);
+            const matchTitle = isIntent ? "⏱️ 意图锁定实体:" : "🎯 命中核心词:";
+            const matchInfoHtml = terms
+              ? `<div style="font-size:11px; color:${themeColor}; margin-bottom:6px; background: rgba(0,0,0, 0.2); padding: 4px 6px; border-radius: 4px; border: 1px dashed ${themeColor};"><b>${matchTitle}</b> ${escapeHtml(terms)}</div>`
+              : "";
 
             // 最终组装该条目的 HTML
             return `
@@ -2054,18 +1825,8 @@ function bindBm25Events() {
 
               for (const [libName, mapInfo] of dirtyChatLibs) {
                 try {
-                  const res = await $.ajax({
-                    url: "/api/plugins/anima-rag/bm25/rebuild_collection",
-                    type: "POST",
-                    contentType: "application/json",
-                    data: JSON.stringify({
-                      collectionId: libName,
-                      bm25Config: getBm25BackendConfig(mapInfo.dict),
-                    }),
-                    dataType: "json",
-                  });
-
-                  if (res.success) {
+                  await rebuildBm25Collection(libName, getBm25BackendConfig(mapInfo.dict));
+                  if (globalSettings.dict_mapping[libName] === mapInfo) {
                     globalSettings.dict_mapping[libName].dirty = false;
                     chatRebuildCount++;
 
@@ -2103,18 +1864,8 @@ function bindBm25Events() {
                 try {
                   const dictContent =
                     globalSettings.custom_dicts[mapInfo.dict]?.words || [];
-                  const resKb = await $.ajax({
-                    url: "/api/plugins/anima-rag/bm25/rebuild_collection",
-                    type: "POST",
-                    contentType: "application/json",
-                    data: JSON.stringify({
-                      collectionId: kbName,
-                      bm25Config: { enabled: true, dictionary: dictContent },
-                    }),
-                    dataType: "json",
-                  });
-
-                  if (resKb.success) {
+                  await rebuildBm25Collection(kbName, { enabled: true, dictionary: dictContent });
+                  if (kbSettings.dict_mapping[kbName] === mapInfo) {
                     kbSettings.dict_mapping[kbName].dirty = false;
                     kbRebuildCount++;
                   }
@@ -2566,10 +2317,7 @@ function bindBm25Events() {
       input.click();
     });
 
-  const STContext =
-    typeof SillyTavern !== "undefined" ? SillyTavern.getContext() : null;
-  if (STContext && STContext.eventSource && STContext.event_types) {
-    STContext.eventSource.on(STContext.event_types.CHAT_CHANGED, () => {
+  refreshBm25Bindings = () => {
       // 聊天或角色切换后，按当前角色绑定刷新词典 UI。
       const charSettings = getCharBm25Settings();
       const globalSettings = getGlobalBm25Settings();
@@ -2599,13 +2347,7 @@ function bindBm25Events() {
       }
 
       refreshLibsUI(charSettings.libs || []);
-    });
-  }
-  document.addEventListener("anima_summary_written", () => {
-    const charSettings = getCharBm25Settings();
-    // 这里调用咱们上一轮刚刚修复好的 refreshLibsUI，它会无条件向底层查询切片状态
-    refreshLibsUI(charSettings.libs || []);
-  });
+  };
 
   setTimeout(() => $tab.find("#bm25_dict_select").trigger("change"), 50);
 }

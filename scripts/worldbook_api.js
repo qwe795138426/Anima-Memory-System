@@ -2,12 +2,13 @@ import { getOrInitNarrativeTime } from "./summary_logic.js";
 import { getSmartCollectionId } from "./utils.js";
 import { insertMemory, deleteMemory, deleteBatchMemory } from "./rag_logic.js";
 import { triggerBm25BuildSingle } from "./bm25_logic.js";
+import { syncMemoryIndexes } from './memory_sync.js';
 
 /**
  * 安全获取当前聊天的世界书名称
  * 如果发现丢失绑定但存在同名世界书，会自动尝试修复绑定
  */
-export async function safeGetChatWorldbookName() {
+export async function safeGetChatWorldbookName(effect = null) {
   if (!window.TavernHelper) return null;
 
   const context = SillyTavern.getContext();
@@ -28,9 +29,11 @@ export async function safeGetChatWorldbookName() {
       `[Anima] 发现未绑定的同名世界书 ${expectedName}，正在尝试自动恢复绑定...`,
     );
     try {
+      if (effect) await effect.check();
       await window.TavernHelper.rebindChatWorldbook("current", expectedName);
       return expectedName; // 绑定成功，返回名称
     } catch (e) {
+      if (effect) throw e;
       console.error("[Anima] 自动恢复世界书绑定失败:", e);
       return null;
     }
@@ -57,6 +60,7 @@ export async function saveSummaryBatchToWorldbook(
   settings,
   fixedChatId = null,
   fixedWorldbookName = null, // ✨ 新增：从调用端传入准确的世界书名
+  effect = null,
 ) {
   if (!window.TavernHelper) throw new Error("TavernHelper missing");
 
@@ -74,7 +78,7 @@ export async function saveSummaryBatchToWorldbook(
     targetChatId === context.chatId &&
     window.TavernHelper.getChatWorldbookName
   ) {
-    wbName = window.TavernHelper.getChatWorldbookName("current");
+    wbName = await window.TavernHelper.getChatWorldbookName("current");
   }
 
   // 降级：如果实在不知道名字，假定为文件名
@@ -87,6 +91,7 @@ export async function saveSummaryBatchToWorldbook(
     if (targetChatId === context.chatId) {
       // ✨ 优化：使用 getOrCreate 确保如果不存在会自动创建并绑定到当前聊天
       // 如果 wbName 已经存在，它只会返回名字；如果不存在，它创建并绑定
+      if (effect) await effect.check();
       wbName = await window.TavernHelper.getOrCreateChatWorldbook(
         "current",
         wbName,
@@ -96,10 +101,12 @@ export async function saveSummaryBatchToWorldbook(
       const existing = await window.TavernHelper.getWorldbook(wbName);
       if (!existing) {
         console.log(`[Anima] 目标世界书 ${wbName} 不存在，正在创建...`);
+        if (effect) await effect.check();
         await window.TavernHelper.createWorldbook(wbName);
       }
     }
   } catch (e) {
+    if (effect) throw e;
     console.error("世界书初始化失败", e);
     // 可以选择 throw 或继续尝试
   }
@@ -110,7 +117,8 @@ export async function saveSummaryBatchToWorldbook(
   const entryName = `chapter_${chapterNum}`;
 
   // 2. 准备基础元数据
-  const narrativeTime = await getOrInitNarrativeTime();
+  if (effect) await effect.check();
+  const narrativeTime = await getOrInitNarrativeTime(effect);
 
   // 3. 获取现有条目 (如果不存在则准备创建)
   const existingEntries = await window.TavernHelper.getWorldbook(wbName);
@@ -123,33 +131,15 @@ export async function saveSummaryBatchToWorldbook(
   // ⚡ 核心逻辑：清理旧数据 (Clean Slate)
   // 修复：智能判断是否需要调用后端删除，防止全新 Batch 生成时卡死
   // ============================================================
+  let oldBatch = false;
   if (targetEntry) {
-    let hasOldBatchData = false;
     if (Array.isArray(targetEntry.extra.history)) {
-      hasOldBatchData = targetEntry.extra.history.some(
+      oldBatch = targetEntry.extra.history.some(
         (h) => h.batch_id === batchId,
       );
     }
 
-    // B. 只有当确实存在旧数据，且有关联向量库时，才请求后端删除
-    // 这样全新的总结（如 Batch 4）就会跳过此步骤，不再发生网络请求撞车
-    if (hasOldBatchData) {
-      const smartCollectionId = getSmartCollectionId();
-
-      if (smartCollectionId) {
-        console.log(
-          `[Anima] 检测到 Batch ${batchId} 的旧数据，正在请求后端清理向量...`,
-        );
-        // 改为使用 smartCollectionId
-        await deleteBatchMemory(smartCollectionId, batchId);
-      } else {
-        console.warn(
-          `[Anima] 警告：无法获取合法的 Collection ID，后端旧批次可能残留。`,
-        );
-      }
-    } else {
-      console.log(`[Anima] Batch ${batchId} 为全新内容，跳过向量清理步骤。`);
-    }
+    // Remove obsolete slices only after the replacement book is committed.
 
     // C. 清理 Worldbook 文本内容 (本地操作，保持不变)
     // 这里的逻辑很安全：如果是新 Batch，oldSlices 为空，循环不会执行，不会误删内容
@@ -218,7 +208,9 @@ export async function saveSummaryBatchToWorldbook(
 
   if (targetEntry) {
     // === 更新模式 ===
+    if (effect) await effect.check();
     await window.TavernHelper.updateWorldbookWith(wbName, (entries) => {
+      if (effect && !effect.current()) return entries;
       const e = entries.find((x) => x.uid === targetEntry.uid);
       if (!e) return entries;
 
@@ -298,11 +290,16 @@ export async function saveSummaryBatchToWorldbook(
         history: newHistoryItems,
       },
     };
+    if (effect) await effect.check();
     await window.TavernHelper.createWorldbookEntries(wbName, [newEntry]);
   }
 
   // ============================================================
-  // ⚡ 触发向量 & BM25 更新 (Trigger Vector & BM25)
+  const synced = await syncMemoryIndexes(wbName, newHistoryItems.map(item => item.unique_id), { effect, chatId: targetChatId });
+  if (synced !== null) return;
+  if (effect) await effect.check();
+  if (oldBatch) await deleteBatchMemory(getSmartCollectionId(), batchId);
+  // Legacy anima-rag without /memory/sync.
   // ============================================================
   const settingsOld = context.extensionSettings?.anima_rag || {};
   const settingsNew =
@@ -343,6 +340,7 @@ export async function saveSummaryBatchToWorldbook(
   // 两条链路相互独立，且等待 BM25 完成后再返回，避免 UI 提前显示“待重构”。
   const successIds = [];
   for (const item of newHistoryItems) {
+    if (effect) await effect.check();
     if (shouldAutoVectorize) {
       try {
         const result = await insertMemory(
@@ -370,6 +368,7 @@ export async function saveSummaryBatchToWorldbook(
     }
 
     if (isBm25Auto && entryUid) {
+      if (effect) await effect.check();
       try {
         await triggerBm25BuildSingle(
           item.unique_id,
@@ -385,6 +384,7 @@ export async function saveSummaryBatchToWorldbook(
 
   // 更新世界书里的“绿标”同步状态
   if (successIds.length > 0) {
+    if (effect) await effect.check();
     await window.TavernHelper.updateWorldbookWith(wbName, (entries) => {
       entries.forEach((entry) => {
         if (entry.extra && Array.isArray(entry.extra.history)) {
@@ -408,30 +408,7 @@ export async function saveSummaryBatchToWorldbook(
  * 删除单条总结的辅助函数
  */
 export async function deleteSummaryItem(wbName, entryUid, targetIndex) {
-  try {
-    const currentEntries = await window.TavernHelper.getWorldbook(wbName);
-    const targetEntry = currentEntries.find((x) => x.uid === entryUid);
-
-    // === 🚀 修复核心：直接使用 getSmartCollectionId 获取精准的库名称 ===
-    const collectionId = getSmartCollectionId();
-
-    if (collectionId) {
-      console.log(
-        `[Anima] 正在请求后端删除向量: ID=${collectionId}, Index=${targetIndex}`,
-      );
-
-      // 调用 rag_logic.js 中的接口
-      await deleteMemory(collectionId, targetIndex);
-
-      console.log(`[Anima] 后端向量 #${targetIndex} 删除请求已发送`);
-    } else {
-      console.warn("[Anima] 找不到对应的 Collection ID，跳过后端的向量删除");
-    }
-  } catch (e) {
-    console.error("尝试删除向量时出错 (不影响前端删除):", e);
-  }
-
-  // === 👇 下面删除世界书文本内容的逻辑保持完全不变 👇 ===
+  const chatId = SillyTavern.getContext().chatId;
   await window.TavernHelper.updateWorldbookWith(wbName, (entries) => {
     const e = entries.find((x) => x.uid === entryUid);
     if (!e) return entries;
@@ -462,6 +439,9 @@ export async function deleteSummaryItem(wbName, entryUid, targetIndex) {
 
     return entries;
   });
+  if (await syncMemoryIndexes(wbName, [targetIndex], { chatId }) === null) {
+    await deleteMemory(getSmartCollectionId(), targetIndex);
+  }
 }
 
 /**
@@ -474,7 +454,8 @@ export async function updateSummaryContent(
   newContent,
   newTags,
 ) {
-  let batchId = null; // ✨ 提取出来供 BM25 使用
+  const chatId = SillyTavern.getContext().chatId;
+  let batchId = null;
 
   await window.TavernHelper.updateWorldbookWith(wbName, (entries) => {
     const e = entries.find((x) => x.uid === entryUid);
@@ -485,7 +466,7 @@ export async function updateSummaryContent(
     const regex = new RegExp(`<${targetIndex}>[\\s\\S]*?<\\/${targetIndex}>`);
 
     if (regex.test(e.content)) {
-      e.content = e.content.replace(regex, newBlock);
+      e.content = e.content.replace(regex, () => newBlock);
     } else {
       e.content = e.content + "\n\n" + newBlock;
     }
@@ -509,6 +490,7 @@ export async function updateSummaryContent(
   });
 
   // 1. 触发原有的向量更新 (维持你原有的调度器)
+  if (await syncMemoryIndexes(wbName, [targetIndex], { chatId }) !== null) return;
   scheduleVectorUpdate(targetIndex);
 
   // 2. ✨ 直接触发 BM25 更新 (无需防抖，因为是点击保存按钮触发的)
@@ -626,7 +608,7 @@ export async function addSingleSummaryItem(
 
   // 2. 写入世界书完成后，复用现有的向量化触发器
   // triggerVectorUpdate 内部会读取开关，如果开启会自动同步并变绿
-  triggerVectorUpdate(uniqueId);
+  if (await syncMemoryIndexes(wbName, [uniqueId], { chatId: targetChatId }) === null) await triggerVectorUpdate(uniqueId);
 }
 
 // worldbook_api.js
@@ -734,7 +716,7 @@ export async function clearKnowledgeEntry(isCurrent = () => true) {
       const entry = currentEntries.find(
         (e) => e.name === RAG_KNOWLEDGE_ENTRY_NAME,
       );
-      if (entry) {
+      if (entry && entry.content === target.content && entry.enabled === target.enabled) {
         entry.content = "";
         entry.enabled = false;
         entry.keys = ["rag_knowledge"];
@@ -1197,8 +1179,8 @@ export async function clearRagEntry(isCurrent = () => true) {
   if (!isCurrent() || !targetEntry?.content) return;
   await window.TavernHelper.updateWorldbookWith(wbName, (currentEntries) => {
     if (!isCurrent()) return currentEntries;
-    const e = currentEntries.find((x) => x.uid === targetEntry.uid);
-    if (e) e.content = "";
+    const e = currentEntries.find((x) => x.uid === targetEntry.uid && x.name === RAG_ENTRY_NAME);
+    if (e && e.content === targetEntry.content) e.content = "";
     return currentEntries;
   });
 }

@@ -2,6 +2,11 @@
   "display_name": "Anima Memory System",
   "loading_order": 100,
   "generate_interceptor": "Anima_RAG_Interceptor",
+  "hooks": {
+    "disable": "disableAutomation",
+    "delete": "disableAutomation",
+    "enable": "enableAutomation"
+  },
   "js": "index.js",
   "css": "style.css",
   "author": "Ellina",

@@ -1,3 +1,28 @@
+// A chat name can recur on another card. The message object also changes on reload.
+export function captureChatOwner(getContext) {
+  const { chatId, characterId, groupId, chat, captureChatSession } = getContext();
+  const load = !groupId && captureChatSession?.('load');
+  return () => {
+    const now = getContext();
+    return now.chatId === chatId && now.characterId === characterId &&
+      now.groupId === groupId && now.chat === chat && (!load || load());
+  };
+}
+
+export function captureMessageRange(getContext, start, end, { trackStatus = true, prompt = false } = {}) {
+  const ownsChat = captureChatOwner(getContext);
+  const { chat, groupId, captureChatSession } = getContext();
+  const confirmed = !groupId && captureChatSession?.('confirmed');
+  const ownsPrompt = prompt && !groupId && captureChatSession?.('prompt');
+  // A swipe or its status can change in place without changing the selected
+  // body. Other plugins' floor bookkeeping is safe only after the host ACK.
+  const key = msg => JSON.stringify([{ ...msg, variables: undefined, variables_initialized: undefined },
+    trackStatus ? msg.variables?.[msg.swipe_id ?? 0]?.anima_data ?? msg.variables?.anima_data : undefined]);
+  const turns = chat.slice(start, end + 1).map(msg => [msg, key(msg)]);
+  return () => ownsChat() && (!confirmed || confirmed()) && (!ownsPrompt || ownsPrompt()) && turns.length === end - start + 1 &&
+    turns.every(([msg, value], i) => chat[start + i] === msg && key(msg) === value);
+}
+
 export function escapeHtml(text) {
   if (!text) return text;
   return text

@@ -1,5 +1,6 @@
 // @ts-nocheck
 import { getAnimaConfig } from "./api.js";
+import { getSmartCollectionId } from './utils.js';
 import {
   safeGetChatWorldbookName,
   getSummaryTextFromEntry,
@@ -67,6 +68,7 @@ export function getBm25BackendConfig(targetDictName = null) {
         : {};
     activeDictName =
       globalSettings.dict_mapping?.[currentLibName]?.dict ||
+      globalSettings.dict_mapping?.[legacyBm25Name()]?.dict ||
       charSettings.bound_dict ||
       null;
   }
@@ -205,8 +207,7 @@ export async function triggerBm25BuildSingle(
 
   const context = SillyTavern.getContext();
 
-  const chatId = context.chatId;
-  const safeChatId = chatId ? chatId.replace(/\.jsonl?$/i, "") : "default";
+  const safeChatId = getCurrentBm25LibName();
 
   // 1. 获取全局字典池
   const globalSettings =
@@ -275,8 +276,7 @@ export async function triggerBm25BuildBatch(dirtyItems) {
   if (!dirtyItems || dirtyItems.length === 0) return true;
 
   const context = SillyTavern.getContext();
-  const chatId = context.chatId;
-  const safeChatId = chatId ? chatId.replace(/\.jsonl?$/i, "") : "default";
+  const safeChatId = getCurrentBm25LibName();
 
   // 获取当前绑定的词典配置
   const globalSettings =
@@ -369,6 +369,10 @@ export async function markAllBm25SyncedBatch(uniqueIds) {
  * 获取当前聊天对应的安全 BM25 库名 (从 bm25.js 中复用过来的工具函数)
  */
 export function getCurrentBm25LibName() {
+  return getSmartCollectionId() || legacyBm25Name();
+}
+
+function legacyBm25Name() {
   const context = SillyTavern.getContext();
   const chatId = context.chatId;
   const safeChatId = chatId ? chatId.replace(/\.jsonl?$/i, "") : "default";

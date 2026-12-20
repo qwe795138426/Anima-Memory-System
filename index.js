@@ -1,6 +1,6 @@
 // 引入各个页面的管理器
 import { initApiSettings } from "./scripts/api.js";
-import { initStatusSettings, refreshStatusPanel } from "./scripts/status.js";
+import { initStatusSettings, refreshStatusPanel, cancelStatusRefresh } from "./scripts/status.js";
 import {
   initSummarySettings,
   updateStatusInputs,
@@ -11,7 +11,7 @@ import {
   getIsSummarizing,
   getSummarySettings,
 } from "./scripts/summary_logic.js";
-import { initRagSettings, clearLastRetrievalResult } from "./scripts/rag.js";
+import { initRagSettings, clearLastRetrievalResult, cancelRagDiscovery } from "./scripts/rag.js";
 import {
   insertMemory,
   queryDual,
@@ -19,8 +19,8 @@ import {
   getLastRetrievalPayload,
 } from "./scripts/rag_logic.js";
 // @ts-ignore
-import { initKnowledgeSettings } from "./scripts/knowledge.js";
-import { initBm25Settings } from "./scripts/bm25.js";
+import { initKnowledgeSettings, cancelKbList, loadAndRenderKbList } from "./scripts/knowledge.js";
+import { initBm25Settings, refreshBm25Bindings } from "./scripts/bm25.js";
 import { initInterceptor } from "./scripts/interceptor.js";
 import {
   clearRagEntry,
@@ -40,11 +40,40 @@ import {
   saveSettingsToCharacterCard,
 } from "./scripts/status_logic.js";
 import { initToolsSettings } from "./scripts/tools.js";
-import { escapeHtml } from "./scripts/utils.js";
+import { captureMessageRange, escapeHtml } from "./scripts/utils.js";
 import { defaultStatusPrompts } from "./config/default_status_prompts.js";
 import { defaultGCPrompts } from "./config/default_gc_prompts.js";
 import { defaultRagStrategy } from "./config/default_rag_strategy.js";
 import { defaultBeautifyTemplate } from "./config/default_beautify_template.js";
+
+import { createStatusPilot } from "./scripts/status_pilot.js";
+
+let statusPilot;
+let startAutomation, stopAutomation;
+let pluginDisabled = false;
+let resumeMode = 'legacy';
+
+export function disableAutomation() {
+  if (pluginDisabled) return;
+  pluginDisabled = true;
+  resumeMode = statusPilot?.inspect().mode ?? 'legacy';
+  statusPilot?.setMode('disabled');
+  stopAutomation?.();
+  stopAutomation = undefined;
+}
+
+export function enableAutomation() {
+  if (!pluginDisabled) return;
+  pluginDisabled = false;
+  if (startAutomation) stopAutomation = startAutomation();
+}
+// Explicit, page-local opt-in after both Anima and host services have started.
+export function setStatusPilot(mode) {
+  return !pluginDisabled && (statusPilot?.setMode(mode) ?? false);
+}
+export function inspectStatusPilot() {
+  return statusPilot?.inspect();
+}
 
 (function () {
   // 1. 定义基础外壳
@@ -118,10 +147,9 @@ import { defaultBeautifyTemplate } from "./config/default_beautify_template.js";
     initApiSettings();
     initStatusSettings();
     initSummarySettings();
-    initRagSettings();
+    initRagSettings(!pluginDisabled);
     initKnowledgeSettings();
     initBm25Settings();
-    initInterceptor();
     initStatusMacro();
     initToolsSettings();
 
@@ -135,7 +163,6 @@ import { defaultBeautifyTemplate } from "./config/default_beautify_template.js";
 
   // 3. 全局事件绑定
   function bindGlobalEvents() {
-    let isGreetingSyncPending = false;
     $("#anima-close-btn").on("click", () => {
       $("#anima-overlay").addClass("anima-hidden");
     });
@@ -346,9 +373,81 @@ import { defaultBeautifyTemplate } from "./config/default_beautify_template.js";
       }
     });
 
+    startAutomation = bindAutomation;
+    if (!pluginDisabled) stopAutomation = startAutomation();
+  }
+
+  function bindAutomation() {
     const context = SillyTavern.getContext();
     if (context && context.eventSource) {
-      // 🟢 1. 确保 debounceTimer 定义在这一层，让下面所有事件都能访问到
+      const stopInterceptor = initInterceptor();
+      let isGreetingSyncPending = false;
+      const subscriptions = [];
+      const timers = new Map();
+      let stopped = false;
+      const listen = (event, handler) => {
+        const listener = (...args) => { if (!stopped) return handler(...args); };
+        subscriptions.push(() => context.eventSource.removeListener(event, listener));
+        context.eventSource.on(event, listener);
+      };
+      const later = (fn, ms, cancel) => {
+        if (stopped || timers.size >= 32) { cancel?.(); return; }
+        const id = setTimeout(() => {
+          timers.delete(id);
+          if (!stopped) fn();
+        }, ms);
+        timers.set(id, cancel);
+        return id;
+      };
+      const clearLater = id => {
+        clearTimeout(id);
+        timers.get(id)?.();
+        timers.delete(id);
+      };
+      const delay = ms => new Promise(resolve => later(resolve, ms, resolve));
+      // The host calls only these narrow handlers after a verified commit.
+      // Keep old hosts and ordinary generations on the original listeners.
+      const managedReply = () => context.registerBackgroundEffect && SillyTavern.getContext().chat?.at(-1)?.extra?.background_id;
+      const eligible = (effect) => {
+        const last = window.TavernHelper?.getChatMessages(-1)?.[0];
+        return effect.current() && Number(last?.message_id) === effect.index && !last.is_user &&
+          last.message === effect.last.mes && (last.swipe_id ?? 0) === (effect.last.swipe_id ?? 0) &&
+          (last.role === "assistant" || last.is_user === false) && checkReplyIntegrity(last.message);
+      };
+      statusPilot ??= createStatusPilot({
+        context: () => SillyTavern.getContext(),
+        message: () => window.TavernHelper?.getChatMessages(-1)?.[0],
+        configured: () => !!getStatusSettings()?.status_enabled,
+        complete: checkReplyIntegrity, eligible, execute: handleStatusUpdate,
+      });
+      // Never resume a previously managed mode on the legacy paid path.
+      if (resumeMode === 'legacy') statusPilot.setMode('legacy');
+      const unregisterSummary = context.registerBackgroundEffect?.("anima.summary", () => !stopped && !!getSummarySettings()?.auto_run, async effect => {
+        if (effect.last?.is_user ? !effect.ordinary || !effect.current() : !eligible(effect)) return;
+        for (let n = 0; n < 50 && getIsSummarizing(); n++) {
+          if (!effect.current()) return "pending";
+          await delay(100);
+        }
+        if (!effect.current() || getIsSummarizing()) return "pending";
+        return runSummarizationTask({ effect });
+      });
+      const captureSummaryTarget = () => {
+        const { chat } = SillyTavern.getContext();
+        const last = chat?.at(-1);
+        const index = (chat?.length ?? 0) - 1;
+        const owns = last && captureMessageRange(() => SillyTavern.getContext(), index, index, { prompt: true });
+        return () => owns?.() ? last : undefined;
+      };
+      const scheduleSummary = (expected) => {
+        const current = SillyTavern.getContext();
+        const last = current.chat?.at(-1);
+        if (!last || last !== expected || last.extra?.background_draft || managedReply()) return;
+        if (current.schedulePluginEffects && !current.groupId) {
+          current.schedulePluginEffects(last, ["anima.summary"]);
+          return;
+        }
+        runSummarizationTask();
+      };
       let debounceTimer = null;
       let isGenerationActive = false;
       let preSwipeContent = null;
@@ -362,35 +461,42 @@ import { defaultBeautifyTemplate } from "./config/default_beautify_template.js";
           return;
         }
 
-        if (getIsSummarizing()) {
-          // console.log(`[Anima] Ignored ${source}: Task already running.`);
-          return;
-        }
+        if (getIsSummarizing() && !context.schedulePluginEffects) return;
 
         const settings = getSummarySettings();
         if (!settings || !settings.auto_run) return;
 
-        if (debounceTimer) clearTimeout(debounceTimer);
+        if (debounceTimer) clearLater(debounceTimer);
 
-        debounceTimer = setTimeout(() => {
+        const expected = captureSummaryTarget();
+        debounceTimer = later(() => {
           console.log(
             `[Anima] Triggering automation check from ${source} (Delay: ${customDelay}ms)...`,
           );
-          runSummarizationTask();
+          scheduleSummary(expected());
         }, customDelay);
       };
 
       let chatGeneration = 0;
       let initialSummaryTimer;
       let initCheckInterval;
+      const refreshLibraries = () => refreshBm25Bindings?.();
+      document.addEventListener('anima_summary_written', refreshLibraries);
+      subscriptions.push(() => document.removeEventListener('anima_summary_written', refreshLibraries));
+      listen('chat_id_changed', () => { void loadAndRenderKbList(); });
+      listen('chat_id_changed', refreshLibraries);
       // --- 聊天切换事件 ---
-      context.eventSource.on("chat_id_changed", async (chatId) => {
+      listen("chat_id_changed", async (chatId) => {
         const generation = ++chatGeneration;
-        const isCurrent = () => generation === chatGeneration;
-        clearTimeout(debounceTimer);
-        clearTimeout(initialSummaryTimer);
+        preSwipeContent = null;
+        const isCurrent = () => !stopped && generation === chatGeneration;
+        cancelStatusRefresh();
+        cancelRagDiscovery();
+        clearLastRetrievalResult();
+        clearLater(debounceTimer);
+        clearLater(initialSummaryTimer);
         clearInterval(initCheckInterval);
-        console.log("[Anima] Chat Changed to:", chatId || "None (Closed)");
+        console.log("[Anima] Chat changed");
         isGreetingSyncPending = true;
         // 1. 既然聊天变了（无论是换人还是关闭），RAG 缓存和配置必须“全量刷新”
         try {
@@ -405,7 +511,6 @@ import { defaultBeautifyTemplate } from "./config/default_beautify_template.js";
         }
 
         if (!isCurrent()) return;
-        clearLastRetrievalResult();
         initRagSettings();
 
         if (chatId) {
@@ -741,13 +846,14 @@ import { defaultBeautifyTemplate } from "./config/default_beautify_template.js";
         }, 500);
 
         if (chatId) {
-          initialSummaryTimer = setTimeout(() => runSummarizationTask(), 2000);
+          const expected = captureSummaryTarget();
+          initialSummaryTimer = later(() => { if (isCurrent()) scheduleSummary(expected()); }, 2000);
         }
       });
 
-      context.eventSource.on("chat_deleted", async (chatName) => {
+      listen("chat_deleted", async (chatName) => {
         if (!chatName) return;
-        console.log(`[Anima] 监听到聊天删除: ${chatName}`);
+        console.log("[Anima] 监听到聊天删除");
 
         try {
           // 1. 获取当前所有世界书名称
@@ -788,7 +894,7 @@ import { defaultBeautifyTemplate } from "./config/default_beautify_template.js";
           console.error("[Anima] 处理聊天删除事件时出错:", e);
         }
         const deletionGeneration = chatGeneration;
-        setTimeout(() => {
+        later(() => {
           if (deletionGeneration !== chatGeneration) return;
           const { chat, chatId } = SillyTavern.getContext();
           if (chatId && chat.length === 1 && !chat[0].is_user && !chat[0].is_system) {
@@ -806,8 +912,11 @@ import { defaultBeautifyTemplate } from "./config/default_beautify_template.js";
       });
 
       // --- 用户消息上屏 ---
-      context.eventSource.on("user_message_rendered", async (messageId) => {
-        if (getIsSummarizing()) return;
+      listen("user_message_rendered", async (messageId) => {
+        if (getIsSummarizing()) {
+          if (context.schedulePluginEffects) triggerAutomationCheck("user_message_rendered", 2500);
+          return;
+        }
         // 🔥【新增】: 零容忍清洗。User 楼层绝对不允许持有 anima_data。
         // 哪怕是 ST 核心或其他插件写进去的，只要是 User，一律删。
         try {
@@ -862,8 +971,8 @@ import { defaultBeautifyTemplate } from "./config/default_beautify_template.js";
       let statusDebounceTimer = null;
 
       // --- AI 消息上屏 ---
-      context.eventSource.on("character_message_rendered", (messageId) => {
-        if (getIsSummarizing()) return;
+      listen("character_message_rendered", (messageId) => {
+        if (getIsSummarizing() || SillyTavern.getContext().chat?.[messageId]?.extra?.background_draft) return;
         triggerAutomationCheck("character_message_rendered", 1000);
         if (Number(messageId) === 0 && isGreetingSyncPending) {
           console.log("[Anima] 🟢 捕获到开场白渲染，且处于待同步状态...");
@@ -896,7 +1005,7 @@ import { defaultBeautifyTemplate } from "./config/default_beautify_template.js";
               handleGreetingSwipe(true);
             } else {
               if (attempt < maxAttempts) {
-                setTimeout(trySyncGreeting, 250);
+                later(trySyncGreeting, 250);
               } else {
                 console.warn("[Anima] ❌ 初始化同步超时，放弃。");
                 // 超时也关锁，避免无意义的资源消耗
@@ -905,14 +1014,15 @@ import { defaultBeautifyTemplate } from "./config/default_beautify_template.js";
             }
           };
 
-          setTimeout(trySyncGreeting, 200);
+          later(trySyncGreeting, 200);
         }
       });
 
       let wasGenerationStopped = false;
       let generationRevision = 0;
+      let completedBackgroundId;
 
-      context.eventSource.on("generation_started", async (type, arg1, arg2) => {
+      listen("generation_started", async (type, arg1, arg2) => {
         console.log("[Anima Debug] Generation Started Type:", type);
 
         // 🟢 [新增] 核心逻辑：设置 RAG 的重绘状态
@@ -927,7 +1037,7 @@ import { defaultBeautifyTemplate } from "./config/default_beautify_template.js";
           if (msgs && msgs.length > 0) {
             preSwipeContent = msgs[0].message;
           }
-          setTimeout(() => {
+          later(() => {
             refreshStatusPanel();
           }, 50);
         } else {
@@ -940,6 +1050,7 @@ import { defaultBeautifyTemplate } from "./config/default_beautify_template.js";
           return;
         }
         generationRevision++;
+        completedBackgroundId = undefined;
         isGenerationActive = true;
         wasGenerationStopped = false;
 
@@ -991,7 +1102,7 @@ import { defaultBeautifyTemplate } from "./config/default_beautify_template.js";
         console.log("[Anima] 🔒 生成开始，锁定自动化触发器。");
         if (debounceTimer) {
           console.log("[Anima] 🚨 生成开始，强制取消挂起的自动化检查定时器。");
-          clearTimeout(debounceTimer);
+          clearLater(debounceTimer);
           debounceTimer = null;
         }
 
@@ -999,7 +1110,7 @@ import { defaultBeautifyTemplate } from "./config/default_beautify_template.js";
           console.log(
             "[Anima] 检测到真实生成 (Regenerate)，取消开场白状态注入。",
           );
-          clearTimeout(swipeCheckTimer);
+          clearLater(swipeCheckTimer);
           swipeCheckTimer = null;
         }
 
@@ -1008,7 +1119,7 @@ import { defaultBeautifyTemplate } from "./config/default_beautify_template.js";
         cancelStatusTimer(true);
       });
 
-      context.eventSource.on("generation_stopped", () => {
+      listen("generation_stopped", () => {
         console.log("[Anima] 🛑 用户手动取消了生成 (Generation Stopped)");
         wasGenerationStopped = true;
         isGenerationActive = false;
@@ -1018,18 +1129,24 @@ import { defaultBeautifyTemplate } from "./config/default_beautify_template.js";
       // --- 生成结束 (最可靠的触发点) ---
       // 建议：与其监听 character_message_rendered (可能会在编辑消息时多次触发)
       // 不如重点监听 generation_ended，这是 AI 回复完成的确切时间点
-      context.eventSource.on("generation_ended", async () => {
+      listen("generation_ended", async () => {
         if (typeof setSwipeState === "function") {
           setSwipeState(false);
         }
         isGenerationActive = false;
         const revision = generationRevision;
         const session = chatGeneration;
+        const statusSession = statusPilot.captureSession();
         const { chatId, chat } = SillyTavern.getContext();
+        const turn = chat?.at(-1);
+        const floor = (chat?.length ?? 0) - 1;
+        const managed = context.schedulePluginEffects && !context.groupId;
+        const ownsTurn = turn && captureMessageRange(() => SillyTavern.getContext(), floor, floor, { trackStatus: !!managed, prompt: true });
         const isCurrent = () => {
           const current = SillyTavern.getContext();
-          return revision === generationRevision && session === chatGeneration &&
-            current.chatId === chatId && current.chat === chat;
+          return !stopped && revision === generationRevision && session === chatGeneration &&
+            current.chatId === chatId && current.chat === chat && chat?.at(-1) === turn &&
+            !!ownsTurn && ownsTurn();
         };
         if (wasGenerationStopped) {
           await clearRagEntry(isCurrent);
@@ -1038,8 +1155,19 @@ import { defaultBeautifyTemplate } from "./config/default_beautify_template.js";
         }
 
         // 等待 ST 完成数组更新
-        await new Promise((resolve) => setTimeout(resolve, 50));
-        if (!isCurrent() || wasGenerationStopped) return;
+        await delay(50);
+        if (!isCurrent() || wasGenerationStopped || turn?.extra?.background_draft) return;
+        const backgroundId = turn?.extra?.background_id;
+        if (backgroundId && completedBackgroundId === backgroundId) return;
+        if (backgroundId && context.registerBackgroundEffect) {
+          completedBackgroundId = backgroundId;
+          try {
+            await clearRagEntry(isCurrent);
+          } finally {
+            if (isCurrent()) await clearKnowledgeEntry(isCurrent);
+          }
+          return;
+        }
 
         const latestMsgs = window.TavernHelper.getChatMessages(-1);
         if (!latestMsgs || latestMsgs.length === 0) {
@@ -1048,6 +1176,9 @@ import { defaultBeautifyTemplate } from "./config/default_beautify_template.js";
         }
 
         const lastMsg = latestMsgs[0];
+        if (Number(lastMsg.message_id) !== floor || lastMsg.message !== turn.mes || (lastMsg.swipe_id ?? 0) !== (turn.swipe_id ?? 0)) return;
+        // Claim the completed reply before the first asynchronous plugin write.
+        if (backgroundId) completedBackgroundId = backgroundId;
 
         // 如果成功生成，latestMsgs[0]是AI，latestMsgs[1]是User
         // 如果生成失败，latestMsgs[0]是User
@@ -1161,7 +1292,9 @@ import { defaultBeautifyTemplate } from "./config/default_beautify_template.js";
           preSwipeContent = null;
         }
 
-        if (isAi) {
+        // A duplicate generation-ended event cannot distinguish a committed
+        // status from a stale copy. Leave receipt-owned variables to the task.
+        if (isAi && !managed) {
           try {
             const ghostVars = window.TavernHelper.getVariables({
               type: "message",
@@ -1223,36 +1356,56 @@ import { defaultBeautifyTemplate } from "./config/default_beautify_template.js";
         if (!isCurrent()) return;
 
         // --- 2. 原有的总结自动化逻辑 (保留) ---
+        const statusAllowed = statusSession && !statusSession.aborted;
+        if (context.schedulePluginEffects && !context.groupId) {
+          context.schedulePluginEffects(turn, statusAllowed ? ["anima.status", "anima.summary"] : ["anima.summary"]);
+          return;
+        }
         triggerAutomationCheck("generation_ended", 1000);
 
         // --- 3. 新的状态更新逻辑 (保留) ---
         try {
-          await handleStatusUpdate(); // 执行逻辑层更新
+          if (statusAllowed && statusPilot.enabled()) await handleStatusUpdate(); // 旧宿主或群聊
         } catch (e) {
           console.error("[Anima] Post-generation status update failed:", e);
         }
       });
 
-      context.eventSource.on("message_edited", (payload) => {
+      listen("message_edited", (payload) => {
         // payload 通常是 messageId
-        console.log("[Anima] 检测到消息编辑，ID:", payload);
+        console.log("[Anima] 检测到消息编辑");
         // 未来可以在这里调用 status_logic 里的 checkAndShowRefreshButton(payload)
       });
       // --- 开场白切换监听 (Message Swiped) ---
       let swipeCheckTimer = null;
 
-      context.eventSource.on("message_swiped", (msgId) => {
+      listen("message_swiped", (msgId) => {
         if (msgId !== 0) return;
         // console.log("[Anima] Swipe detected on Layer 0...");
 
-        if (swipeCheckTimer) clearTimeout(swipeCheckTimer);
+        if (swipeCheckTimer) clearLater(swipeCheckTimer);
 
         // 延迟 500ms 执行，如果在中途检测到“真实生成”，则会被取消
-        swipeCheckTimer = setTimeout(() => {
+        swipeCheckTimer = later(() => {
           handleGreetingSwipe(false); // false = 显示 Toast
           swipeCheckTimer = null;
         }, 500);
       });
+      return () => {
+        stopped = true;
+        chatGeneration++;
+        cancelStatusRefresh();
+        cancelRagDiscovery();
+        cancelKbList();
+        stopInterceptor();
+        unregisterSummary?.();
+        subscriptions.forEach(remove => remove());
+        for (const timer of timers.keys()) clearLater(timer);
+        clearInterval(initCheckInterval);
+        cancelStatusTimer(true);
+        preSwipeContent = null;
+        clearLastRetrievalResult();
+      };
     }
   }
 
@@ -1358,7 +1511,7 @@ import { defaultBeautifyTemplate } from "./config/default_beautify_template.js";
       console.log("[Anima] js-yaml 已存在，跳过加载。");
     }
 
-    if (typeof window.z === "undefined") {
+    if (!window.z && !window.Zod?.z) {
       dependencyLoads.push(loadLocalLibrary("lib/zod.min.js"));
     } else {
       console.log("[Anima] Zod 已存在，跳过加载。");

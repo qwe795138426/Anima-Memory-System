@@ -1,0 +1,86 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { setImmediate as tick } from 'node:timers/promises';
+import * as utils from '../scripts/utils.js';
+
+for (const mode of ['switch', 'edit', 'draft', 'unchanged']) {
+  test(`summary commit checks source range after ${mode}`, async () => {
+    const src = readFileSync(new URL('../scripts/summary_logic.js', import.meta.url), 'utf8');
+    const start = src.indexOf('async function runSummarizationTask(');
+    const code = src.slice(start, src.indexOf('\n}', src.indexOf('} = {}) {', start)) + 2);
+    const ctx = { chatId: 'same', characterId: 0, chat: [{ mes: 'a' }, { mes: 'b' }] };
+    if (mode === 'draft') ctx.chat[1].extra = { background_draft: 'pending' };
+    const calls = [], errors = [];
+    const noop = () => {};
+    const scope = {
+      ...utils, SillyTavern: { getContext: () => ctx }, getSummarySettings: () => ({}),
+      window: { TavernHelper: { getChatMessages: () => ctx.chat } }, document: { dispatchEvent: noop },
+      getLastSummarizedId: () => -1, getIndexConflictInfo: async () => null,
+      processMessagesWithRegex: msgs => msgs, extractDictUpdates: () => [{ index: 'alice' }],
+      console: { log: noop, warn: noop, error: (...args) => errors.push(args) }, setTimeout: fn => fn(),
+      requestSummaryFromAPI: async () => {
+        calls.push('request');
+        if (mode === 'switch') ctx.characterId++;
+        if (mode === 'edit') ctx.chat[0].mes = 'different';
+        return '{"summaries":[{"summary":"ok"}]}';
+      },
+      autoUpdateDictionary: () => calls.push('dictionary'), saveSummaryBatchToWorldbook: () => calls.push('worldbook'),
+      handlePostSummary: () => calls.push('progress'),
+    };
+    const run = Function(...Object.keys(scope), `let isSummarizing = false; return ${code}`)(...Object.values(scope));
+    await run({ force: true, customRange: { start: 0, end: 1 }, manualIndex: 1 });
+    assert.deepEqual(errors, []);
+    assert.deepEqual(calls, mode === 'draft' ? [] : mode === 'unchanged' ? ['request', 'dictionary', 'worldbook', 'progress'] : ['request']);
+  });
+}
+
+function setup() {
+  const src = readFileSync(new URL('../scripts/status_logic.js', import.meta.url), 'utf8');
+  const start = src.indexOf('async function triggerStatusUpdate(');
+  const code = src.slice(start, src.indexOf('\n}', start) + 2);
+  const noop = () => {};
+  const ctx = { chatId: 'same', characterId: 0, chat: [{ mes: 'a', swipe_id: 0 }] };
+  const pending = [], writes = [];
+  const SillyTavern = { getContext: () => ctx };
+  const scope = {
+    ...utils, SillyTavern, window: { dispatchEvent: noop }, activeStatusUpdates: new Set(),
+    console: { log: noop, warn: noop, error: noop }, getStatusSettings: noop, getContextData: noop,
+    constructStatusPrompt: async () => ({ messages: ['prompt'], baseStatus: { data: {} } }),
+    throwIfStatusSyncAborted: noop, generateText: () => new Promise(resolve => pending.push(resolve)),
+    validateStatusData: data => data, showStatusChangeToast: noop, isStatusAbortError: () => false,
+    showStatusErrorToast: noop, saveStatusToMessage: async () => { writes.push(ctx.characterId); },
+  };
+  const run = Function(...Object.keys(scope), `return ${code}`)(...Object.values(scope));
+  return { ctx, run, pending, writes };
+}
+
+for (const mode of ['switch', 'edit', 'swipe', 'replace']) {
+  test(`Anima ignores stale status after ${mode}`, async () => {
+    const { ctx, run, pending, writes } = setup();
+    const first = run(0);
+    await tick();
+    if (mode === 'switch') ctx.characterId++;
+    if (mode === 'edit') ctx.chat[0].mes = 'edited';
+    if (mode === 'swipe') ctx.chat[0].swipe_id++;
+    if (mode === 'replace') ctx.chat[0] = { ...ctx.chat[0] };
+    pending[0]('{"updates":{"时间":"下午"}}');
+    assert.equal(await first, false);
+    assert.deepEqual(writes, []);
+  });
+}
+
+test('Anima isolates same-numbered floors across chats while coalescing duplicates', async () => {
+  const { ctx, run, pending, writes } = setup();
+  const first = run(0);
+  await tick();
+  assert.equal(await run(0), false);
+  ctx.characterId++;
+  ctx.chat = [{ mes: 'b', swipe_id: 0 }];
+  const second = run(0);
+  await tick();
+  assert.equal(pending.length, 2);
+  for (const resolve of pending) resolve('{"updates":{"时间":"下午"}}');
+  assert.deepEqual(await Promise.all([first, second]), [false, true]);
+  assert.deepEqual(writes, [1]);
+});

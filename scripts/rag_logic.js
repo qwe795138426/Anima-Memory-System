@@ -6,6 +6,7 @@ import { getBm25BackendConfig } from "./bm25_logic.js";
 
 // 🟢 [新增] 全局状态：当前是否为重绘 (Swipe)
 let _isSwipeMode = false;
+export const retrievalPreviewLimit = 256 * 1024;
 let _lastRetrievalPayload = null;
 
 export function clearLastRetrievalPayload() {
@@ -522,6 +523,7 @@ export async function queryDual({
   isSilent = false,
   bm25Configs,
   isCurrent = () => true,
+  signal,
   kbPayload,
 }) {
   const showToast = (msg, type = "info", title = "Anima RAG") => {
@@ -567,13 +569,13 @@ export async function queryDual({
   // 此时保持原有逻辑：默认检索当前聊天
   else {
     console.log(
-      `[Anima RAG] ⚠️ 无 UI 配置，回退至默认当前聊天: ${cleanMainId}`,
+      "[Anima RAG] 使用当前聊天的默认绑定",
     );
     finalChatIds = [cleanMainId].filter(Boolean);
   }
 
   // 打印最终决定检索的列表
-  console.log(`[Anima] 🟢 最终检索列表: [${finalChatIds.join(", ")}]`);
+  console.log("[Anima] 检索库数量", finalChatIds.length);
 
   // KB 清洗 (保持不变)
   const finalKbContext = kbPayload?.kbContext || { ids: [], strategy: {} };
@@ -672,23 +674,7 @@ export async function queryDual({
   ];
   let isPeriodActive = finalCyclicTags.length > 0;
 
-  if (activeHolidayTags.length > 0) {
-    console.log(`[Anima RAG] 🎉 节日触发: ${activeHolidayTags.join(", ")}`);
-  }
-
-  // 2. 周期/事件日志
-  if (isPeriodActive) {
-    console.log(
-      `[Anima RAG] 🩸 周期/事件活跃 (Count=${stratConfig.period?.count}): ${finalCyclicTags.join(", ")}`,
-    );
-  }
-
-  // 3. 状态触发日志
-  if (finalStatusTags.length > 0) {
-    console.log(
-      `[Anima RAG] 🚑 状态触发 (Count=${stratConfig.status?.count}): ${finalStatusTags.join(", ")}`,
-    );
-  }
+  console.log("[Anima RAG] 标签数量", activeHolidayTags.length, finalCyclicTags.length, finalStatusTags.length);
 
   // 构建 Chat 策略 Payload
   const chatStrategyPayload = {
@@ -734,15 +720,9 @@ export async function queryDual({
     const isRerankEnabled = settings?.rerank_enabled === true;
     const rerankCount = settings?.rerank_count || 30;
 
-    let response = null;
-    let attempt = 0;
-    const maxAttempts = 3;
-    let lastError = null;
-
-    while (attempt < maxAttempts) {
-      if (!isCurrent()) return {};
-      try {
-        response = await callBackend("/query", {
+    // Embedding and reranking may already have been charged after a transport failure.
+    if (signal?.aborted || !isCurrent()) return {};
+    const response = await callBackend("/query", {
           searchText,
           bm25SearchText: finalBm25Text,
           apiConfig: embedApiConfig,
@@ -765,118 +745,21 @@ export async function queryDual({
           },
           kbContext: finalKbContext,
           bm25Configs: bm25Configs,
-        });
-        if (!response) {
-          throw new Error("后端未返回任何数据 (网络或服务异常)");
-        }
-        if (response.error || response.success === false) {
-          throw new Error(
-            response.error || response.message || "后端返回了失败状态",
-          );
-        }
-        // 如果数据结构完全不对（连空数组都没有），同样视为崩溃
-        if (
-          !response.chat_results &&
-          !response.kb_results &&
-          !response.merged_chat_results
-        ) {
-          throw new Error("后端返回了异常的数据结构 (API可能已崩溃)");
-        }
-        break; // 请求成功，跳出重试循环
-      } catch (e) {
-        if (!isCurrent()) return {};
-        attempt++;
-        lastError = e;
-        // 使用 e.message 或 e 本身，防止拿到的是一个复杂对象
-        const errorDetail =
-          e.message || (typeof e === "string" ? e : "未知原因");
-        console.warn(
-          `[Anima RAG] ⚠️ 检索请求尝试 ${attempt}/${maxAttempts} 失败:`,
-          errorDetail,
-        );
-
-        if (attempt < maxAttempts) {
-          await new Promise((r) => setTimeout(r, 1500)); // 静默等待1.5秒后重试
-        } else {
-          response = null; // 彻底失败后，清空 response 确保进入下方的拦截逻辑
-        }
-      }
+        }, "POST", signal);
+    if (signal?.aborted || !isCurrent()) return {};
+    if (!response || response.error || response.success === false ||
+        !(response.chat_results || response.kb_results || response.merged_chat_results)) {
+      throw new Error('Invalid retrieval response');
     }
-
-    if (!response) {
-      // 达到最大重试次数后仍然失败
-      console.error("[Anima RAG] 💥 双轨检索彻底崩溃，已放弃尝试:", lastError);
-      return {
-        chat_results: [],
-        kb_results: [],
-        bm25_chat_results: [],
-        bm25_kb_results: [],
-        _is_critical_failure: true, // 🟢 增加彻底失败标记供拦截器读取
-        _error_msg: lastError ? lastError.message : "未知网络或服务错误",
-      };
-    }
-
-    if (!isCurrent()) return {};
-    _lastRetrievalPayload = {
-      query: searchText,
-      bm25Query: finalBm25Text,
-      ...response,
-    };
-    if (
-      response &&
-      response._debug_logs &&
-      Array.isArray(response._debug_logs)
-    ) {
-      const logs = response._debug_logs;
-      const totalCount =
-        (response.chat_results?.length || 0) +
-        (response.kb_results?.length || 0);
-
-      /* console.groupCollapsed(
-        `%c[Anima RAG] 🕵️ 检索报告 | 命中: ${totalCount} | 日志: ${logs.length} 条`,
-        "color: #22d3ee; font-weight: bold; background: #0f172a; padding: 2px 6px; border-radius: 4px;",
-      ); */
-
-      logs.forEach((log) => {
-        // 🎨 样式区分：Echo 系统用紫色，普通检索用青色
-        const isEcho = (log.step || "").includes("Echo");
-
-        const stepColor = isEcho ? "#d8b4fe" : "#67e8f9"; // 紫色 vs 青色
-        const stepLabel = `[${log.step}]`.padEnd(15, " ");
-
-        // 构建元数据字符串 (库名 + 分数 + ID)
-        let metaParts = [];
-        if (log.library) metaParts.push(log.library);
-        if (log.uniqueID && log.uniqueID !== "-")
-          metaParts.push(`ID:${log.uniqueID}`);
-        if (log.score && log.score !== "-") metaParts.push(`Sc:${log.score}`);
-        const metaStr =
-          metaParts.length > 0 ? `[${metaParts.join(" | ")}]` : "";
-
-        // 打印
-        console.log(
-          `%c${stepLabel}%c ${metaStr} %c${log.tags || log.info || ""}`,
-          `color: ${stepColor}; font-weight: bold; font-family: monospace;`, // Step 样式
-          "color: #94a3b8; font-size: 0.9em;", // Meta 样式 (灰色)
-          "color: inherit;", // 内容默认颜色
-        );
-      });
-
-      console.groupEnd();
-    }
-    // 调试日志回传 UI (合并 Chat 和 KB 的日志，或者只传 Chat 的)
-    // 目前后端只返回了 Chat 的 debug 记录在 _debug_logs 中，如果需要 KB 的也可以让后端加
-    if (response && response._debug_logs) {
+    // Only the explicit preview panes use this cache. Oversize results still feed the prompt.
+    const preview = { query: searchText, bm25Query: finalBm25Text, ...response };
+    _lastRetrievalPayload = JSON.stringify(preview).length <= retrievalPreviewLimit ? preview : null;
+    if (_lastRetrievalPayload && response._debug_logs) {
       import("./rag.js")
-        .then((uiModule) => {
-          if (isCurrent() && uiModule.updateLastRetrievalResult) {
-            uiModule.updateLastRetrievalResult({
-              query: searchText,
-              ...response, // 🟢 [修改] 展开所有后端返回的字段（包含 vector_chat_results, _debug_logs 等）
-            });
-          }
+        .then(ui => {
+          if (preview === _lastRetrievalPayload && isCurrent()) ui.updateLastRetrievalResult(preview);
         })
-        .catch((e) => console.warn(e));
+        .catch(() => console.warn('[Anima RAG] 预览未更新'));
     }
 
     return {
@@ -888,14 +771,15 @@ export async function queryDual({
       merged_kb_results: response.merged_kb_results || [],
     };
   } catch (e) {
-    console.error("[Anima RAG] 双轨检索发生致命异常:", e);
+    if (signal?.aborted || !isCurrent()) return {};
+    console.error("[Anima RAG] 检索未完成");
     return {
       chat_results: [],
       kb_results: [],
       bm25_chat_results: [],
       bm25_kb_results: [],
       _is_critical_failure: true, // 🟢 发生代码级别错误时同样拦截
-      _error_msg: e.message,
+      _error_msg: "检索未完成，请核对用量",
     };
   }
 }

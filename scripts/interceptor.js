@@ -225,21 +225,23 @@ async function constructBm25Query(chat, bm25Settings, ragSettings) {
 
 let retrievalRevision = 0;
 
-export async function initInterceptor() {
-  globalThis.Anima_RAG_Interceptor = async function (
+export function initInterceptor() {
+  let stopped = false;
+  let cancelActive;
+  const intercept = async function (
     chat,
     contextSize,
     abort,
     type,
   ) {
-    console.log(`[Anima Debug] Interceptor Called! Type: ${type}`);
+    if (stopped) return;
 
     const allowedTypes = ["chat", "impersonate", "swipe", "normal"];
     if (type && !allowedTypes.includes(type)) {
-      console.log(`[Anima Debug] 跳过非聊天类型: ${type}`);
       return;
     }
 
+    cancelActive?.();
     const revision = ++retrievalRevision;
     const context = SillyTavern.getContext();
     const { chatId, chat: source, eventSource, event_types } = context;
@@ -252,14 +254,20 @@ export async function initInterceptor() {
       return;
     }
 
-    let cancelled = false;
-    const cancel = () => { cancelled = true; };
+    const controller = new AbortController();
+    const cancel = () => {
+      if (controller.signal.aborted) return;
+      controller.abort();
+      for (const event of invalidators) eventSource.removeListener(event, cancel);
+      if (cancelActive === cancel) cancelActive = undefined;
+    };
     const isCurrent = () => {
       const now = SillyTavern.getContext();
-      return !cancelled && revision === retrievalRevision && now.chatId === chatId &&
+      return !stopped && !controller.signal.aborted && revision === retrievalRevision && now.chatId === chatId &&
         now.chat === source && source?.at(-1) === last && last?.mes === lastText;
     };
     const invalidators = [event_types.CHAT_CHANGED, event_types.GENERATION_STOPPED];
+    cancelActive = cancel;
     for (const event of invalidators) eventSource.on(event, cancel);
     const clearEntries = async () => {
       if (isCurrent()) await clearRagEntry(isCurrent);
@@ -292,10 +300,7 @@ export async function initInterceptor() {
         `[Anima] 向量检索词 Length: ${vectorQueryText.length} | BM25检索词 Length: ${bm25QueryText.length}`,
       );
 
-      // 检索词日志，Debug用
-      console.log(
-        `[Anima Debug 最终检索词快照]\n\n=== 向量 RAG 检索词 ===\n${vectorQueryText}\n\n=== BM25 检索词 ===\n${bm25QueryText}\n\n========================`,
-      );
+      // Query content stays in the request and the explicit local preview.
 
       // 保留用户明确设置的 0：0 表示关闭强制插入最近切片。
       const recentCount = settings.injection_settings?.recent_count ?? 2;
@@ -373,20 +378,21 @@ export async function initInterceptor() {
         excludeIds: recentData.ids,
         bm25Configs: bm25Configs,
         isCurrent,
+        signal: controller.signal,
         kbPayload,
       });
       if (!isCurrent()) return;
 
-      // 🛑 [新增] 致命错误检查：如果检索重试3次依然崩溃，询问用户是否继续
+      // A failed retrieval can already have consumed a paid embedding request.
       if (responsePayload._is_critical_failure) {
         let userWantsToContinue = false;
-        const errorMsg = responsePayload._error_msg || "未知网络异常";
+        const errorMsg = "请检查配置并核对用量，未自动重试";
 
         // 优先尝试使用 ST 原生的 SweetAlert 弹窗，保证 UI 统一美观
         if (window.Swal) {
           const swalResult = await window.Swal.fire({
             title: "检索彻底失败",
-            html: `由于网络波动或后端异常，全部 3 次检索尝试均告失败。<br><br><span style="color:#ef4444;font-size:0.9em;">错误原因: ${errorMsg}</span><br><br>是否无视错误，<strong>跳过检索</strong>直接继续生成回复？`,
+            text: `检索失败：${errorMsg}。是否跳过检索，继续生成回复？`,
             icon: "error",
             showCancelButton: true,
             confirmButtonColor: "#3085d6",
@@ -398,7 +404,7 @@ export async function initInterceptor() {
         } else {
           // 兜底浏览器原生弹窗
           userWantsToContinue = window.confirm(
-            `【Anima RAG】全部 3 次检索尝试均告失败！\n错误: ${errorMsg}\n\n是否跳过检索，直接继续生成回复？\n\n[确定] 继续生成\n[取消] 中断生成`,
+            `【Anima RAG】检索失败。\n错误: ${errorMsg}\n\n是否跳过检索，直接继续生成回复？\n\n[确定] 继续生成\n[取消] 中断生成`,
           );
         }
 
@@ -459,14 +465,22 @@ export async function initInterceptor() {
       } else {
         await updateKnowledgeEntry("", isCurrent);
       }
-    } catch (err) {
-      console.error("[Anima Interceptor] Critical Error:", err);
+    } catch {
+      if (isCurrent()) console.error("[Anima Interceptor] 检索未完成");
       await clearEntries();
     } finally {
-      for (const event of invalidators) eventSource.removeListener(event, cancel);
+      if (cancelActive === cancel) {
+        for (const event of invalidators) eventSource.removeListener(event, cancel);
+        cancelActive = undefined;
+      }
       if (!isCurrent() && typeof abort === "function") abort(true);
     }
   };
 
-  console.log("[Anima] RAG 拦截器已就绪 (双轨支持版)");
+  globalThis.Anima_RAG_Interceptor = intercept;
+  return () => {
+    stopped = true;
+    cancelActive?.();
+    if (globalThis.Anima_RAG_Interceptor === intercept) delete globalThis.Anima_RAG_Interceptor;
+  };
 }

@@ -92,7 +92,7 @@ function attachAbortHandler(signal, onAbort) {
 /**
  * 🌐 纯后端代理请求函数
  * @param {string} targetUrl - 目标地址
- * @param {{method?: string, headers?: Record<string, string>, body?: any, isStream?: boolean, signal?: AbortSignal}} [options={}] - 请求配置
+ * @param {{method?: string, headers?: Record<string, string>, body?: any, isStream?: boolean, signal?: AbortSignal, statusTicket?: object}} [options={}] - 请求配置
  */
 async function proxyFetch(targetUrl, options = {}) {
   const {
@@ -101,7 +101,9 @@ async function proxyFetch(targetUrl, options = {}) {
     body,
     isStream = false,
     signal,
+    statusTicket,
   } = options;
+  const proxy = statusTicket ? "/api/plugins/anima-rag/proxy/status" : "/api/plugins/anima-rag/proxy/forward";
   const stWindow = /** @type {any} */ (window);
   throwIfAborted(signal);
 
@@ -119,11 +121,11 @@ async function proxyFetch(targetUrl, options = {}) {
       };
 
       const jqXHR = stWindow.$.ajax({
-        url: "/api/plugins/anima-rag/proxy/forward",
+        url: proxy,
         type: "POST",
         contentType: "application/json",
         data: JSON.stringify({
-          targetUrl,
+          statusTicket, targetUrl,
           method,
           headers,
           body,
@@ -188,11 +190,11 @@ async function proxyFetch(targetUrl, options = {}) {
     });
 
     const jqXHR = stWindow.$.ajax({
-      url: "/api/plugins/anima-rag/proxy/forward",
+      url: proxy,
       type: "POST",
       contentType: "application/json",
       data: JSON.stringify({
-        targetUrl,
+        statusTicket, targetUrl,
         method,
         headers,
         body,
@@ -1092,7 +1094,6 @@ function bindLogic(type) {
               `测试成功! 返回相关性首位得分: ${firstScore}`,
               "Rerank 系统",
             );
-          console.log("[Anima] Rerank Test Result:", data);
         } else if (type === "rag") {
           const configPayload = {
             source: currentSource,
@@ -1124,7 +1125,6 @@ function bindLogic(type) {
           // 成功后的处理逻辑保持不变
           if (window.toastr)
             window.toastr.success(data.message, "RAG 连接成功");
-          console.log("[Anima] RAG Test Result:", data);
         }
 
         // ============================
@@ -1156,7 +1156,6 @@ function bindLogic(type) {
           }
         }
       } catch (e) {
-        console.error(`[Anima] Test Failed: ${e.message}`);
         let errorMsg = cleanErrorMessage(e.message || "未知错误");
         // 简单美化一下常见错误
         if (errorMsg.includes("401")) errorMsg = "401 鉴权失败 (请检查 Key)";
@@ -1282,7 +1281,6 @@ function bindLogic(type) {
           selectModel.value = models[0];
         }
       } catch (/** @type {any} */ e) {
-        console.error(`[Anima] Connect Error: ${e.message}`);
         let errorMsg = cleanErrorMessage(e.message || "未知错误");
         if (e.status === 403) errorMsg = "403 Forbidden: 检查 Key 或白名单";
         else if (e.responseText)
@@ -1453,500 +1451,450 @@ export async function generateText(
 ) {
   const { signal } = requestOptions || {};
 
-  try {
+  throwIfAborted(signal);
+
+  // 🟢 1. 拦截空数据，防止 map 崩溃
+  if (!promptOrMessages) {
+    throw new Error(
+      `[致命错误] ${purpose} 模块传给 generateText 的消息是空的 (undefined)`,
+    );
+  }
+
+  const config = overrideConfig || getAnimaConfig().api[purpose];
+
+  if (!config || !config.key) {
+    if (config.source !== "openai" && config.source !== "google") {
+      // 允许无 key
+    } else {
+      throw new Error(
+        `未配置 ${purpose.toUpperCase()} 的 API Key 或 URL (请检查设置面板)`,
+      );
+    }
+  }
+
+  const { source, key, model, stream } = config;
+  let { url } = config;
+  if (key && /[^\x20-\x7E]/.test(key)) {
+    throw new Error(
+      "API Key 包含非法字符（如中文标点或全角空格），请重新检查！",
+    );
+  }
+  if (url && /[^\x20-\x7E]/.test(url)) {
+    throw new Error(
+      "API URL 包含非法字符（如中文标点或全角空格），请重新检查！",
+    );
+  }
+  // 获取高级参数 (赋予默认值以防万一)
+  const temperature = Number(config.temperature ?? 1.0);
+  const maxOutput = Number(config.max_output ?? 8192);
+
+  // 🔥【关键修改 1】标准化数据格式
+  // 无论传进来是字符串还是数组，统一转成数组处理
+  let messages = [];
+  if (typeof promptOrMessages === "string") {
+    messages = [{ role: "user", content: promptOrMessages }];
+  } else {
+    messages = promptOrMessages; // 直接使用传入的数组
+  }
+
+  // ============================================================
+  // 1. Google Gemini 处理逻辑
+  // ============================================================
+  if (source === "google") {
+    let targetUrl;
+    const headers = { "Content-Type": "application/json" };
+    const isCustomUrl = url && !url.includes("googleapis.com");
+
+    // 第一步：将所有角色映射为 user 或 model
+    const rawGoogleContents = messages.map((msg) => {
+      let gRole = "user";
+      if (msg.role === "assistant") {
+        gRole = "model"; // AI 回复映射为 model
+      } else if (msg.role === "system") {
+        gRole = "user"; // System 映射为 user
+      } else {
+        gRole = "user"; // User 保持 user
+      }
+      return {
+        role: gRole,
+        parts: [{ text: msg.content }],
+      };
+    });
+
+    // 🔥【关键修改 2】第二步：强制合并相邻的同角色消息 (满足 Gemini 强制交替规则)
+    const googleContents = [];
+    rawGoogleContents.forEach((curr) => {
+      if (
+        googleContents.length > 0 &&
+        googleContents[googleContents.length - 1].role === curr.role
+      ) {
+        // 如果当前角色和上一个角色相同，直接把文本用双换行拼接在一起
+        googleContents[googleContents.length - 1].parts[0].text +=
+          "\n\n" + curr.parts[0].text;
+      } else {
+        // 否则作为一个新的消息块推入数组
+        googleContents.push(curr);
+      }
+    });
+
+    // 构造请求体
+    const requestBody = {
+      contents: googleContents,
+      safetySettings: [
+        {
+          category: "HARM_CATEGORY_HARASSMENT",
+          threshold: "BLOCK_NONE",
+        },
+        {
+          category: "HARM_CATEGORY_HATE_SPEECH",
+          threshold: "BLOCK_NONE",
+        },
+        {
+          category: "HARM_CATEGORY_SEXUALLY_EXPLICIT",
+          threshold: "BLOCK_NONE",
+        },
+        {
+          category: "HARM_CATEGORY_DANGEROUS_CONTENT",
+          threshold: "BLOCK_NONE",
+        },
+        {
+          category: "HARM_CATEGORY_CIVIC_INTEGRITY",
+          threshold: "BLOCK_NONE",
+        },
+      ],
+      generationConfig: {
+        temperature: temperature, // ✅ 应用温度
+        topP: 0.98,
+        topK: 60,
+        maxOutputTokens: maxOutput, // ✅ 应用最大输出
+      },
+    };
+
+    // 确定 Endpoint：流式 vs 非流式
+    const methodAction = stream ? "streamGenerateContent" : "generateContent";
+
+    if (isCustomUrl) {
+      let baseUrl = url.trim().replace(/\/+$/, "");
+      if (
+        !baseUrl.includes("/models") &&
+        !baseUrl.includes("/generateContent")
+      ) {
+        baseUrl = `${baseUrl}/v1beta/models/${model}:${methodAction}`;
+      } else {
+        // 如果用户填了 ...:generateContent，我们尝试根据开关替换成 ...:streamGenerateContent
+        if (stream)
+          baseUrl = baseUrl.replace(
+            ":generateContent",
+            ":streamGenerateContent",
+          );
+        else
+          baseUrl = baseUrl.replace(
+            ":streamGenerateContent",
+            ":generateContent",
+          );
+      }
+      targetUrl = baseUrl;
+      headers["Authorization"] = `Bearer ${key}`;
+    } else {
+      targetUrl = `https://generativelanguage.googleapis.com/v1beta/models/${model}:${methodAction}?key=${key}`;
+    }
+
     throwIfAborted(signal);
 
-    // 🟢 1. 拦截空数据，防止 map 崩溃
-    if (!promptOrMessages) {
+    const response = await proxyFetch(targetUrl, {
+      method: "POST",
+      headers: headers,
+      body: requestBody,
+      isStream: stream,
+      statusTicket: requestOptions?.statusTicket,
+      signal,
+    });
+
+    throwIfAborted(signal);
+
+    if (!response.ok) {
+      let rawError = response.statusText;
+      try {
+        // 兼容错误状态下的解析
+        rawError = response.json
+          ? await response.json()
+          : await response.text();
+      } catch (e) {}
       throw new Error(
-        `[致命错误] ${purpose} 模块传给 generateText 的消息是空的 (undefined)`,
+        formatApiError(response.status, rawError, response.statusText),
       );
     }
 
-    const config = overrideConfig || getAnimaConfig().api[purpose];
+    let text = "";
 
-    // 🟢 2. 打印看看当前到底读到了什么配置
-    console.log(`[Anima Debug] 发起 ${purpose} 请求...`);
-    console.log(`[Anima Debug] 读到的配置:`, config);
-    console.log(`[Anima Debug] 传进来的消息:`, promptOrMessages);
-
-    if (!config || !config.key) {
-      if (config.source !== "openai" && config.source !== "google") {
-        // 允许无 key
-      } else {
-        throw new Error(
-          `未配置 ${purpose.toUpperCase()} 的 API Key 或 URL (请检查设置面板)`,
-        );
-      }
-    }
-
-    const { source, key, model, stream } = config;
-    let { url } = config;
-    if (key && /[^\x20-\x7E]/.test(key)) {
-      throw new Error(
-        "API Key 包含非法字符（如中文标点或全角空格），请重新检查！",
-      );
-    }
-    if (url && /[^\x20-\x7E]/.test(url)) {
-      throw new Error(
-        "API URL 包含非法字符（如中文标点或全角空格），请重新检查！",
-      );
-    }
-    // 获取高级参数 (赋予默认值以防万一)
-    const temperature = Number(config.temperature ?? 1.0);
-    const maxOutput = Number(config.max_output ?? 8192);
-
-    // 🔥【关键修改 1】标准化数据格式
-    // 无论传进来是字符串还是数组，统一转成数组处理
-    let messages = [];
-    if (typeof promptOrMessages === "string") {
-      messages = [{ role: "user", content: promptOrMessages }];
-    } else {
-      messages = promptOrMessages; // 直接使用传入的数组
-    }
-
-    // ============================================================
-    // 1. Google Gemini 处理逻辑
-    // ============================================================
-    if (source === "google") {
-      let targetUrl;
-      const headers = { "Content-Type": "application/json" };
-      const isCustomUrl = url && !url.includes("googleapis.com");
-
-      // 第一步：将所有角色映射为 user 或 model
-      const rawGoogleContents = messages.map((msg) => {
-        let gRole = "user";
-        if (msg.role === "assistant") {
-          gRole = "model"; // AI 回复映射为 model
-        } else if (msg.role === "system") {
-          gRole = "user"; // System 映射为 user
-        } else {
-          gRole = "user"; // User 保持 user
-        }
-        return {
-          role: gRole,
-          parts: [{ text: msg.content }],
-        };
-      });
-
-      // 🔥【关键修改 2】第二步：强制合并相邻的同角色消息 (满足 Gemini 强制交替规则)
-      const googleContents = [];
-      rawGoogleContents.forEach((curr) => {
-        if (
-          googleContents.length > 0 &&
-          googleContents[googleContents.length - 1].role === curr.role
-        ) {
-          // 如果当前角色和上一个角色相同，直接把文本用双换行拼接在一起
-          googleContents[googleContents.length - 1].parts[0].text +=
-            "\n\n" + curr.parts[0].text;
-        } else {
-          // 否则作为一个新的消息块推入数组
-          googleContents.push(curr);
-        }
-      });
-
-      // 构造请求体
-      const requestBody = {
-        contents: googleContents,
-        safetySettings: [
-          {
-            category: "HARM_CATEGORY_HARASSMENT",
-            threshold: "BLOCK_NONE",
-          },
-          {
-            category: "HARM_CATEGORY_HATE_SPEECH",
-            threshold: "BLOCK_NONE",
-          },
-          {
-            category: "HARM_CATEGORY_SEXUALLY_EXPLICIT",
-            threshold: "BLOCK_NONE",
-          },
-          {
-            category: "HARM_CATEGORY_DANGEROUS_CONTENT",
-            threshold: "BLOCK_NONE",
-          },
-          {
-            category: "HARM_CATEGORY_CIVIC_INTEGRITY",
-            threshold: "BLOCK_NONE",
-          },
-        ],
-        generationConfig: {
-          temperature: temperature, // ✅ 应用温度
-          topP: 0.98,
-          topK: 60,
-          maxOutputTokens: maxOutput, // ✅ 应用最大输出
-        },
-      };
-
-      // 确定 Endpoint：流式 vs 非流式
-      const methodAction = stream ? "streamGenerateContent" : "generateContent";
-
-      if (isCustomUrl) {
-        let baseUrl = url.trim().replace(/\/+$/, "");
-        if (
-          !baseUrl.includes("/models") &&
-          !baseUrl.includes("/generateContent")
-        ) {
-          baseUrl = `${baseUrl}/v1beta/models/${model}:${methodAction}`;
-        } else {
-          // 如果用户填了 ...:generateContent，我们尝试根据开关替换成 ...:streamGenerateContent
-          if (stream)
-            baseUrl = baseUrl.replace(
-              ":generateContent",
-              ":streamGenerateContent",
-            );
-          else
-            baseUrl = baseUrl.replace(
-              ":streamGenerateContent",
-              ":generateContent",
-            );
-        }
-        targetUrl = baseUrl;
-        headers["Authorization"] = `Bearer ${key}`;
-      } else {
-        targetUrl = `https://generativelanguage.googleapis.com/v1beta/models/${model}:${methodAction}?key=${key}`;
-      }
-
-      // 🔴 [DEBUG] 打印 Google 请求日志
-      console.log(
-        `[Anima Debug] Google Request:`,
-        JSON.parse(JSON.stringify({ url: targetUrl, body: requestBody })),
-      );
-
+    if (!stream) {
+      // 1. 非流式：直接调用 json()
+      let data;
       try {
         throwIfAborted(signal);
-
-        const response = await proxyFetch(targetUrl, {
-          method: "POST",
-          headers: headers,
-          body: requestBody,
-          isStream: stream,
-          signal,
-        });
-
+        data = await response.json();
         throwIfAborted(signal);
+      } catch (e) {
+        if (e?.name === "AbortError") throw e;
+        throw new Error("内容不完整或解析错误");
+      }
 
-        if (!response.ok) {
-          let rawError = response.statusText;
-          try {
-            // 兼容错误状态下的解析
-            rawError = response.json
-              ? await response.json()
-              : await response.text();
-          } catch (e) {}
-          throw new Error(
-            formatApiError(response.status, rawError, response.statusText),
-          );
-        }
+      text = data.candidates?.[0]?.content?.parts?.[0]?.text;
+      if (!text) {
+        text =
+          data.choices?.[0]?.message?.content || data.choices?.[0]?.text;
+      }
+      if (!text) throw new Error("回复内容为空");
+    } else {
+      // 2. 流式：使用 Reader 消费流并按 SSE 格式 (Server-Sent Events) 解析
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder("utf-8");
+      let buffer = "";
 
-        let text = "";
+      while (true) {
+        throwIfAborted(signal);
+        const { done, value } = await reader.read();
+        throwIfAborted(signal);
+        if (done) break;
 
-        if (!stream) {
-          // 1. 非流式：直接调用 json()
-          let data;
-          try {
-            throwIfAborted(signal);
-            data = await response.json();
-            throwIfAborted(signal);
-          } catch (e) {
-            if (e?.name === "AbortError") throw e;
-            throw new Error("内容不完整或解析错误");
-          }
+        // 解码当前块并追加到缓冲区
+        buffer += decoder.decode(value, { stream: true });
 
-          text = data.candidates?.[0]?.content?.parts?.[0]?.text;
-          if (!text) {
-            text =
-              data.choices?.[0]?.message?.content || data.choices?.[0]?.text;
-          }
-          if (!text) throw new Error("回复内容为空");
-        } else {
-          // 2. 流式：使用 Reader 消费流并按 SSE 格式 (Server-Sent Events) 解析
-          const reader = response.body.getReader();
-          const decoder = new TextDecoder("utf-8");
-          let buffer = "";
+        // 按行分割处理，防止 JSON 被截断
+        const lines = buffer.split("\n");
+        // 弹出最后一行（可能是不完整的），留在 buffer 里等下一波数据拼接
+        buffer = lines.pop();
 
-          while (true) {
-            throwIfAborted(signal);
-            const { done, value } = await reader.read();
-            throwIfAborted(signal);
-            if (done) break;
+        for (const line of lines) {
+          const trimmed = line.trim();
+          if (!trimmed) continue; // 忽略空行
 
-            // 解码当前块并追加到缓冲区
-            buffer += decoder.decode(value, { stream: true });
+          // 检查是否是 SSE 格式的行
+          if (trimmed.startsWith("data: ")) {
+            const jsonStr = trimmed.slice(6); // 剥离 "data: "
+            if (jsonStr === "[DONE]") continue; // 兼容部分网关会发出的结束符
 
-            // 按行分割处理，防止 JSON 被截断
-            const lines = buffer.split("\n");
-            // 弹出最后一行（可能是不完整的），留在 buffer 里等下一波数据拼接
-            buffer = lines.pop();
+            try {
+              const data = JSON.parse(jsonStr);
 
-            for (const line of lines) {
-              const trimmed = line.trim();
-              if (!trimmed) continue; // 忽略空行
-
-              // 检查是否是 SSE 格式的行
-              if (trimmed.startsWith("data: ")) {
-                const jsonStr = trimmed.slice(6); // 剥离 "data: "
-                if (jsonStr === "[DONE]") continue; // 兼容部分网关会发出的结束符
-
-                try {
-                  const data = JSON.parse(jsonStr);
-
-                  // 兼容可能被包成数组，也可能是单个对象的情况
-                  if (Array.isArray(data)) {
-                    data.forEach((chunk) => {
-                      const chunkText =
-                        chunk.candidates?.[0]?.content?.parts?.[0]?.text;
-                      if (chunkText) text += chunkText;
-                    });
-                  } else {
-                    const chunkText =
-                      data.candidates?.[0]?.content?.parts?.[0]?.text;
-                    if (chunkText) text += chunkText;
-                  }
-                } catch (e) {
-                  console.warn(
-                    "[Anima Debug] 单行 JSON 解析失败:",
-                    e,
-                    "Line:",
-                    trimmed,
-                  );
-                  throw new Error("内容不完整或解析错误");
-                }
-              }
-              // 兼容非 SSE 格式（有些直连网关可能返回原生的数组流）
-              else if (trimmed.startsWith("[") || trimmed.startsWith("{")) {
-                try {
-                  const data = JSON.parse(trimmed);
+              // 兼容可能被包成数组，也可能是单个对象的情况
+              if (Array.isArray(data)) {
+                data.forEach((chunk) => {
                   const chunkText =
-                    data.candidates?.[0]?.content?.parts?.[0]?.text;
+                    chunk.candidates?.[0]?.content?.parts?.[0]?.text;
                   if (chunkText) text += chunkText;
-                } catch (e) {
-                  throw new Error("内容不完整或解析错误");
-                }
-              }
-            }
-          }
-
-          // 结束后，检查 buffer 中是否还有遗留的数据没处理
-          const residual = buffer.trim();
-          if (residual.startsWith("data: ")) {
-            const jsonStr = residual.slice(6).trim();
-            if (jsonStr === "[DONE]") {
-              // 正常结束标记，不参与解析。
-            } else if (jsonStr) {
-              try {
-                const data = JSON.parse(jsonStr);
+                });
+              } else {
                 const chunkText =
                   data.candidates?.[0]?.content?.parts?.[0]?.text;
                 if (chunkText) text += chunkText;
-              } catch (e) {
-                throw new Error("内容不完整或解析错误");
               }
+            } catch {
+              throw new Error("内容不完整或解析错误");
             }
-          } else if (residual.startsWith("[") || residual.startsWith("{")) {
+          }
+          // 兼容非 SSE 格式（有些直连网关可能返回原生的数组流）
+          else if (trimmed.startsWith("[") || trimmed.startsWith("{")) {
             try {
-              const data = JSON.parse(residual);
-              const chunkText = data.candidates?.[0]?.content?.parts?.[0]?.text;
+              const data = JSON.parse(trimmed);
+              const chunkText =
+                data.candidates?.[0]?.content?.parts?.[0]?.text;
               if (chunkText) text += chunkText;
             } catch (e) {
               throw new Error("内容不完整或解析错误");
             }
           }
         }
-
-        if (!text) throw new Error("回复内容为空");
-        return text;
-      } catch (error) {
-        throw error;
       }
-    }
 
-    // ============================================================
-    // 2. 通用/OpenAI Compatible (浏览器直连模式 - 彻底解决 Auth 问题)
-    // ============================================================
-    else {
-      let conversationStarted = false;
-      // 1. 消息格式清洗
-      messages = messages.map((msg, index) => {
-        if (msg.role === "user" || msg.role === "assistant") {
-          conversationStarted = true;
-        }
-        if (msg.role === "system") {
-          if (index > 0 || conversationStarted) {
-            return { ...msg, role: "user" };
-          }
-        }
-        return msg;
-      });
-
-      // 2. URL 构造
-      // processApiUrl 会自动处理 /v1 后缀
-      let targetUrl = processApiUrl(url, source);
-      // 防御性清理：去掉末尾的 /chat/completions 或 /，我们下面手动加
-      targetUrl = targetUrl
-        .replace(/\/chat\/completions\/?$/, "")
-        .replace(/\/+$/, "");
-
-      const endpoint = `${targetUrl}/chat/completions`;
-
-      // 3. 构造请求体
-      const requestBody = {
-        model: model,
-        messages: messages,
-        temperature: temperature,
-        max_tokens: maxOutput, // OpenAI 标准参数
-        top_p: 1,
-        stream: !!stream, // 根据开关决定是否流式
-      };
-
-      // 4. 发起原生 Fetch 请求
-      console.log(
-        "[Anima Debug] Backend Proxy Fetch to: ${endpoint}",
-        requestBody,
-      );
-
-      try {
-        throwIfAborted(signal);
-
-        const response = await proxyFetch(endpoint, {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${key}`,
-          },
-          body: requestBody,
-          isStream: !!stream,
-          signal,
-        });
-
-        throwIfAborted(signal);
-
-        if (!response.ok) {
-          const errText = await response.text();
-
-          // 抛出带有状态码的错误，这样 toastr 就能显示 "401: Invalid Key"
-          throw new Error(formatApiError(response.status, errText));
-        }
-
-        // ==========================================
-        // 响应解析 (兼容流式和非流式)
-        // ==========================================
-
-        // A. 非流式
-        if (!stream) {
-          let data;
+      // 结束后，检查 buffer 中是否还有遗留的数据没处理
+      const residual = buffer.trim();
+      if (residual.startsWith("data: ")) {
+        const jsonStr = residual.slice(6).trim();
+        if (jsonStr === "[DONE]") {
+          // 正常结束标记，不参与解析。
+        } else if (jsonStr) {
           try {
-            throwIfAborted(signal);
-            data = await response.json();
-            throwIfAborted(signal);
+            const data = JSON.parse(jsonStr);
+            const chunkText =
+              data.candidates?.[0]?.content?.parts?.[0]?.text;
+            if (chunkText) text += chunkText;
           } catch (e) {
-            if (e?.name === "AbortError") throw e;
             throw new Error("内容不完整或解析错误");
           }
-
-          // 🔥【新增】优先检查厂商返回的错误信息
-          // 很多中转站或 API 会返回 200 OK 但 body 里包含 error
-          if (data.error) {
-            console.error("[Anima] API Error Details:", data.error);
-            const errorMsg = cleanErrorMessage(data.error);
-            throw new Error(`API 业务错误: ${errorMsg}`);
-          }
-
-          const choice = data.choices?.[0];
-          const message = choice?.message;
-
-          // 优先取 content；如果为空，尝试取 reasoning_content（防止因 max_tokens 截断导致报错）；最后尝试 text
-          const content =
-            message?.content || message?.reasoning_content || choice?.text;
-
-          // 🔥 2. HTTP 200 但内容为空的处理
-          if (!content) {
-            console.warn(
-              "[Anima] Empty Content. Full Response:",
-              JSON.stringify(data, null, 2),
-            );
-
-            // 交给调用方统一展示错误，避免同一个 API 错误弹出多次。
-            throw new Error("回复内容为空");
-          }
-          return content;
         }
-
-        // B. 流式解析 (SSE)
-        // 即使是 summary 任务通常等待结果，我们也要正确消耗流
-        const reader = response.body.getReader();
-        const decoder = new TextDecoder("utf-8");
-        let fullText = "";
-        let buffer = "";
-
-        while (true) {
-          throwIfAborted(signal);
-          const { done, value } = await reader.read();
-          throwIfAborted(signal);
-          if (done) break;
-
-          // 解码当前块并追加到缓冲区
-          buffer += decoder.decode(value, { stream: true });
-
-          // 按行分割处理
-          const lines = buffer.split("\n");
-          // 数组最后一行可能不完整，留到下一次处理
-          buffer = lines.pop();
-
-          for (const line of lines) {
-            const trimmed = line.trim();
-            if (trimmed.startsWith("data: ")) {
-              const jsonStr = trimmed.slice(6);
-              if (jsonStr === "[DONE]") continue;
-              try {
-                const json = JSON.parse(jsonStr);
-                const content =
-                  json.choices?.[0]?.delta?.content ||
-                  json.choices?.[0]?.text ||
-                  json.content;
-                if (content) fullText += content;
-              } catch (e) {
-                throw new Error("内容不完整或解析错误");
-              }
-            }
-          }
+      } else if (residual.startsWith("[") || residual.startsWith("{")) {
+        try {
+          const data = JSON.parse(residual);
+          const chunkText = data.candidates?.[0]?.content?.parts?.[0]?.text;
+          if (chunkText) text += chunkText;
+        } catch (e) {
+          throw new Error("内容不完整或解析错误");
         }
-
-        const residual = buffer.trim();
-        if (residual.startsWith("data: ")) {
-          const jsonStr = residual.slice(6).trim();
-          if (jsonStr && jsonStr !== "[DONE]") {
-            try {
-              const json = JSON.parse(jsonStr);
-              const content =
-                json.choices?.[0]?.delta?.content ||
-                json.choices?.[0]?.text ||
-                json.content;
-              if (content) fullText += content;
-            } catch (e) {
-              throw new Error("内容不完整或解析错误");
-            }
-          }
-        }
-
-        if (!fullText) throw new Error("回复内容为空");
-        return fullText;
-      } catch (error) {
-        if (error?.name === "AbortError") throw error;
-        console.error("[Anima] Direct API Error Details:", error);
-        throw error;
       }
     }
-  } catch (error) {
-    if (error?.name === "AbortError") {
-      throw error;
+
+    if (!text) throw new Error("回复内容为空");
+    return text;
+  }
+
+  // ============================================================
+  // 2. 通用/OpenAI Compatible (浏览器直连模式 - 彻底解决 Auth 问题)
+  // ============================================================
+  else {
+    let conversationStarted = false;
+    // 1. 消息格式清洗
+    messages = messages.map((msg, index) => {
+      if (msg.role === "user" || msg.role === "assistant") {
+        conversationStarted = true;
+      }
+      if (msg.role === "system") {
+        if (index > 0 || conversationStarted) {
+          return { ...msg, role: "user" };
+        }
+      }
+      return msg;
+    });
+
+    // 2. URL 构造
+    // processApiUrl 会自动处理 /v1 后缀
+    let targetUrl = processApiUrl(url, source);
+    // 防御性清理：去掉末尾的 /chat/completions 或 /，我们下面手动加
+    targetUrl = targetUrl
+      .replace(/\/chat\/completions\/?$/, "")
+      .replace(/\/+$/, "");
+
+    const endpoint = `${targetUrl}/chat/completions`;
+
+    // 3. 构造请求体
+    const requestBody = {
+      model: model,
+      messages: messages,
+      temperature: temperature,
+      max_tokens: maxOutput, // OpenAI 标准参数
+      top_p: 1,
+      stream: !!stream, // 根据开关决定是否流式
+    };
+
+    throwIfAborted(signal);
+
+    const response = await proxyFetch(endpoint, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${key}`,
+      },
+      body: requestBody,
+      isStream: !!stream,
+      statusTicket: requestOptions?.statusTicket,
+      signal,
+    });
+
+    throwIfAborted(signal);
+
+    if (!response.ok) {
+      const errText = await response.text();
+
+      // 抛出带有状态码的错误，这样 toastr 就能显示 "401: Invalid Key"
+      throw new Error(formatApiError(response.status, errText));
     }
 
-    // 🟢 3. 捕捉真正的错误原因并打印到 F12
-    console.error(
-      `[Anima 崩溃现场] generateText 在处理 ${purpose} 时炸了:`,
-      error.message,
-    );
-    throw error; // 继续向上抛出
+    // ==========================================
+    // 响应解析 (兼容流式和非流式)
+    // ==========================================
+
+    // A. 非流式
+    if (!stream) {
+      let data;
+      try {
+        throwIfAborted(signal);
+        data = await response.json();
+        throwIfAborted(signal);
+      } catch (e) {
+        if (e?.name === "AbortError") throw e;
+        throw new Error("内容不完整或解析错误");
+      }
+
+      // 🔥【新增】优先检查厂商返回的错误信息
+      // 很多中转站或 API 会返回 200 OK 但 body 里包含 error
+      if (data.error) {
+        const errorMsg = cleanErrorMessage(data.error);
+        throw new Error(`API 业务错误: ${errorMsg}`);
+      }
+
+      const choice = data.choices?.[0];
+      const message = choice?.message;
+
+      // 优先取 content；如果为空，尝试取 reasoning_content（防止因 max_tokens 截断导致报错）；最后尝试 text
+      const content =
+        message?.content || message?.reasoning_content || choice?.text;
+
+      // 🔥 2. HTTP 200 但内容为空的处理
+      if (!content) {
+        // 交给调用方统一展示错误，避免同一个 API 错误弹出多次。
+        throw new Error("回复内容为空");
+      }
+      return content;
+    }
+
+    // B. 流式解析 (SSE)
+    // 即使是 summary 任务通常等待结果，我们也要正确消耗流
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder("utf-8");
+    let fullText = "";
+    let buffer = "";
+
+    while (true) {
+      throwIfAborted(signal);
+      const { done, value } = await reader.read();
+      throwIfAborted(signal);
+      if (done) break;
+
+      // 解码当前块并追加到缓冲区
+      buffer += decoder.decode(value, { stream: true });
+
+      // 按行分割处理
+      const lines = buffer.split("\n");
+      // 数组最后一行可能不完整，留到下一次处理
+      buffer = lines.pop();
+
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (trimmed.startsWith("data: ")) {
+          const jsonStr = trimmed.slice(6);
+          if (jsonStr === "[DONE]") continue;
+          try {
+            const json = JSON.parse(jsonStr);
+            const content =
+              json.choices?.[0]?.delta?.content ||
+              json.choices?.[0]?.text ||
+              json.content;
+            if (content) fullText += content;
+          } catch (e) {
+            throw new Error("内容不完整或解析错误");
+          }
+        }
+      }
+    }
+
+    const residual = buffer.trim();
+    if (residual.startsWith("data: ")) {
+      const jsonStr = residual.slice(6).trim();
+      if (jsonStr && jsonStr !== "[DONE]") {
+        try {
+          const json = JSON.parse(jsonStr);
+          const content =
+            json.choices?.[0]?.delta?.content ||
+            json.choices?.[0]?.text ||
+            json.content;
+          if (content) fullText += content;
+        } catch (e) {
+          throw new Error("内容不完整或解析错误");
+        }
+      }
+    }
+
+    if (!fullText) throw new Error("回复内容为空");
+    return fullText;
   }
 }

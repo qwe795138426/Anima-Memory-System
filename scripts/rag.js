@@ -28,11 +28,22 @@ let regexComponent = null;
 // ==========================================
 // 1. 定义一个内存变量
 let _lastRetrievalResult = null;
+let glowTimer;
+let discovery;
+
+export function cancelRagDiscovery() {
+  discovery?.abort();
+  discovery = undefined;
+}
 
 // ✅ 2. 新增：导出清理函数
 export function clearLastRetrievalResult() {
   clearLastRetrievalPayload();
+  clearTimeout(glowTimer);
+  glowTimer = undefined;
   _lastRetrievalResult = null;
+  $('#anima-global-log-modal').addClass('anima-hidden');
+  $('#anima-global-log-content').empty();
   $("#rag_btn_last_result").removeClass("glow-effect"); // 去掉高亮
   // console.log("[Anima RAG] Last result cache cleared.");
 }
@@ -45,7 +56,8 @@ export function updateLastRetrievalResult(data) {
   const $btn = $("#rag_btn_last_result");
   $btn.addClass("glow-effect");
   // 你可以在 CSS 里加个简单动画，或者只是简单地闪烁一下
-  setTimeout(() => $btn.removeClass("glow-effect"), 1000);
+  clearTimeout(glowTimer);
+  glowTimer = setTimeout(() => $btn.removeClass("glow-effect"), 1000);
 }
 
 const PARENT_MODULE_NAME = "anima_memory_system";
@@ -217,14 +229,15 @@ export async function saveChatRagFiles(files) {
 
   context.chatMetadata["anima_rag_active_files"] = uniqueFiles;
   await context.saveMetadata();
-  console.log("[Anima RAG] Metadata saved:", uniqueFiles);
+  console.log("[Anima RAG] 已保存绑定数量", uniqueFiles.length);
 }
 
 // ==========================================
 // 2. 初始化入口
 // ==========================================
 
-export function initRagSettings() {
+export function initRagSettings(allowDiscovery = true) {
+  cancelRagDiscovery();
   const container = document.getElementById("tab-rag");
   if (!container) return;
 
@@ -246,36 +259,41 @@ export function initRagSettings() {
 
   // 🟢 修改点 C：异步执行“智能发现”逻辑
   // 只有在从未设置过（FirstLoad）且有聊天ID时才检查
-  if (isFirstLoad && currentChatId) {
-    tryAutoBindExistingDB();
+  if (allowDiscovery && isFirstLoad && currentChatId) {
+    const request = discovery = new AbortController();
+    tryAutoBindExistingDB(request.signal, currentChatId, context.chatMetadata)
+      .finally(() => { if (discovery === request) discovery = undefined; });
   }
 }
 
 // 🟢 新增辅助函数：尝试自动绑定已存在的、命名正确的数据库
-async function tryAutoBindExistingDB() {
+async function tryAutoBindExistingDB(signal, chatId, metadata) {
   // 1. 获取标准化的后端ID (e.g. "角色名_2023-05-12_...")
   const smartId = getSmartCollectionId();
   if (!smartId) return;
 
   try {
     // 2. 问后端：你有哪些数据库？
-    const availableDbs = await getAvailableCollections();
+    const availableDbs = await getAvailableCollections(signal);
+    const current = SillyTavern.getContext();
+    if (signal.aborted || current.chatId !== chatId || current.chatMetadata !== metadata ||
+        getSmartCollectionId() !== smartId || getChatRagFiles() !== undefined) return;
 
     // 3. 检查：我们要找的 smartId 是否真的存在？
     if (availableDbs && availableDbs.includes(smartId)) {
-      console.log(`[Anima RAG] 发现已存在的同名数据库，自动关联: ${smartId}`);
+      console.log("[Anima RAG] 已发现匹配的数据库");
 
       // 4. 存在才关联，并且关联的是 smartId (带下划线的)，不是原始 ID
       await saveChatRagFiles([smartId]);
 
       // 5. 刷新界面显示
-      renderUnifiedFileList();
+      if (!signal.aborted) renderUnifiedFileList();
     } else {
-      console.log(`[Anima RAG] 暂无同名数据库 (${smartId})，保持未关联状态。`);
+      console.log("[Anima RAG] 暂无匹配的数据库");
       // 什么都不做，界面保持为空，符合你的要求
     }
   } catch (e) {
-    console.warn("[Anima RAG] 自动关联检查失败:", e);
+    if (!signal.aborted) console.warn("[Anima RAG] 自动关联检查失败");
   }
 }
 

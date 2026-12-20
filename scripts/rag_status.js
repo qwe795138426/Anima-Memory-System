@@ -1,4 +1,5 @@
 import { showRagModal } from "./rag.js";
+import { syncMemoryIndexes } from './memory_sync.js';
 import {
   getSummaryTextFromEntry,
   triggerVectorUpdate,
@@ -92,6 +93,7 @@ export async function showVectorStatusModal() {
             <button id="anima-rag-btn-rebuild-all" class="anima-btn small" style="background-color: #dc2626; color: white; border: 1px solid #b91c1c; white-space:nowrap;">
                 <i class="fa-solid fa-dumpster-fire"></i> 一键重建
             </button>
+            <button id="anima-repair-indexes" class="anima-btn small secondary">修复向量和 BM25</button>
             <button id="anima-rag-btn-refresh-list" class="anima-btn small secondary" style="white-space:nowrap;">
                 <i class="fa-solid fa-sync"></i>
             </button>
@@ -117,6 +119,15 @@ export async function showVectorStatusModal() {
   renderRagHistoryPage();
 
   // 4. 绑定翻页/刷新事件
+  $('#anima-repair-indexes').on('click', async function () {
+    if (!confirm('按当前世界书修复已启用的索引。缺失或过期的向量需要请求模型，可能产生费用。继续吗？')) return;
+    this.disabled = true;
+    try {
+      const repaired = await syncMemoryIndexes(wbName, [], { repair: true });
+      if (repaired === null) toastr.warning('当前 anima-rag 不支持双索引修复。');
+      if (repaired) await showVectorStatusModal();
+    } finally { this.disabled = false; }
+  });
   $("#anima-rag-btn-refresh-list").on("click", () => showVectorStatusModal());
 
   $("#anima-rag-btn-sync-dirty").on("click", async function () {
