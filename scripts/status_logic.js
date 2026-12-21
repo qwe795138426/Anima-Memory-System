@@ -643,19 +643,18 @@ export async function triggerStatusUpdate(targetMsgId, options = {}) {
     throwIfStatusSyncAborted(signal);
     if (effect) await effect.begin();
     if (!ownsTurn()) return false;
-    // Reserve time for validation and the chat ACK within the five-minute lease.
-    const timeout = effect?.report ? AbortSignal.timeout(270000) : null;
+    // Only the caller can cancel this request. The host renews its local receipt separately.
     let first, responseText;
     try {
       responseText = await generateText(messages, "status", null, {
-        signal: timeout ? AbortSignal.any(signal ? [signal, timeout] : [timeout]) : signal,
+        signal,
         onFirst: effect?.report ? () => { first ??= effect.report('first'); } : undefined,
         statusTicket: effect?.pilot ? effect.dispatchTicket() : undefined,
       });
     } catch (error) {
       await first;
       const status = error?.status;
-      const stage = timeout?.aborted ? 'timeout' : signal?.aborted ? 'cancelled'
+      const stage = signal?.aborted ? 'cancelled' : error?.name === 'TimeoutError' ? 'timeout'
         : status >= 400 ? 'http' : status === 0 ? 'network' : error?.message === '回复内容为空' ? 'empty'
         : error?.message === '内容不完整或解析错误' || status === 200 ? 'format'
         : error?.message?.startsWith('API 业务错误') ? 'http' : 'network';

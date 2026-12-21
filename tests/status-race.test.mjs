@@ -56,6 +56,22 @@ function setup(overrides = {}) {
   return { ctx, run, pending, writes };
 }
 
+test('automatic status passes through the caller signal without creating a deadline', async () => {
+  const owner = new AbortController();
+  let observed, calls = 0;
+  const { ctx, run } = setup({ generateText: async (_m, _p, _c, options) => {
+    calls++;
+    observed = options.signal;
+    return '{"updates":{}}';
+  } });
+  const effect = { index: 0, last: ctx.chat[0], current: () => true, async begin() {}, async report() {} };
+  assert.equal(await run(0, { effect, signal: owner.signal }), true);
+  assert.equal(observed, owner.signal);
+  owner.abort();
+  assert.equal(observed.aborted, true);
+  assert.equal(calls, 1);
+});
+
 for (const mode of ['format', 'http', 'invalid', 'network', 'empty', 'unchanged']) {
   test('status reports ' + mode + ' once without retry, staging or writing', async () => {
     let paid = 0;
