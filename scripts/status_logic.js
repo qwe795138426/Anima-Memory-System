@@ -1190,7 +1190,9 @@ export async function syncStatusToWorldBook(
   const context = SillyTavern.getContext();
   if (!context.chatId) return;
 
-  let wbName = await safeGetChatWorldbookName(effect);
+  const ownsChat = captureChatOwner(() => SillyTavern.getContext());
+  let wbName = await safeGetChatWorldbookName(effect, ownsChat);
+  if (!ownsChat()) return;
   if (effect) {
     await effect.check();
     if (!effect.current()) throw Error('Status target changed');
@@ -1211,23 +1213,22 @@ export async function syncStatusToWorldBook(
     if (effect) await effect.check();
   }
 
+  if (!ownsChat()) return;
+  // The settings panel uses short aliases; TavernHelper reads position.type and position.role.
+  const position = injectConfig.position;
+  const type = position === 'before_char' ? 'before_character_definition'
+    : position === 'after_char' ? 'after_character_definition' : position || 'at_depth';
   const entryData = {
-    keys: ["anima_status", "status_injection"],
     content: finalContent,
     name: "[anima_status]",
     enabled: settings.status_enabled !== false,
-    strategy: { type: "constant" },
+    strategy: { type: "constant", keys: ["anima_status", "status_injection"] },
     position: {
-      type: injectConfig.position || "at_depth",
+      type,
+      role: ['user', 'assistant'].includes(injectConfig.role) ? injectConfig.role : 'system',
       depth: injectConfig.depth ?? 1,
       order: injectConfig.order ?? 100,
     },
-    role:
-      injectConfig.role === "user"
-        ? 1
-        : injectConfig.role === "assistant"
-          ? 2
-          : 0,
   };
 
   const entries = await window.TavernHelper.getWorldbook(wbName);
@@ -1237,9 +1238,10 @@ export async function syncStatusToWorldBook(
     if (!effect.current()) throw Error('Status target changed');
   }
 
+  if (!ownsChat()) return;
   if (existing) {
     await window.TavernHelper.updateWorldbookWith(wbName, (entries) => {
-      if (effect && !effect.current()) throw Error('Status target changed');
+      if (!ownsChat() || (effect && !effect.current())) throw Error('Status target changed');
       const e = entries.find((x) => x.uid === existing.uid);
       if (e) Object.assign(e, entryData);
       return entries;

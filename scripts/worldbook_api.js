@@ -8,7 +8,7 @@ import { syncMemoryIndexes } from './memory_sync.js';
  * 安全获取当前聊天的世界书名称
  * 如果发现丢失绑定但存在同名世界书，会自动尝试修复绑定
  */
-export async function safeGetChatWorldbookName(effect = null) {
+export async function safeGetChatWorldbookName(effect = null, ownsChat = () => true) {
   if (!window.TavernHelper) return null;
 
   const context = SillyTavern.getContext();
@@ -17,6 +17,7 @@ export async function safeGetChatWorldbookName(effect = null) {
 
   // 1. 尝试正常获取
   let wbName = await window.TavernHelper.getChatWorldbookName("current");
+  if (!ownsChat()) return null;
   if (wbName) return wbName;
 
   // 2. 补救逻辑：推导名称并查找
@@ -30,6 +31,7 @@ export async function safeGetChatWorldbookName(effect = null) {
     );
     try {
       if (effect) await effect.check();
+      if (!ownsChat()) return null;
       await window.TavernHelper.rebindChatWorldbook("current", expectedName);
       return expectedName; // 绑定成功，返回名称
     } catch (e) {
