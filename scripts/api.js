@@ -92,7 +92,7 @@ function attachAbortHandler(signal, onAbort) {
 /**
  * 🌐 纯后端代理请求函数
  * @param {string} targetUrl - 目标地址
- * @param {{method?: string, headers?: Record<string, string>, body?: any, isStream?: boolean, signal?: AbortSignal, statusTicket?: object}} [options={}] - 请求配置
+ * @param {{method?: string, headers?: Record<string, string>, body?: any, isStream?: boolean, signal?: AbortSignal, statusTicket?: object, onFirst?: () => void}} [options={}] - 请求配置
  */
 async function proxyFetch(targetUrl, options = {}) {
   const {
@@ -101,7 +101,7 @@ async function proxyFetch(targetUrl, options = {}) {
     body,
     isStream = false,
     signal,
-    statusTicket,
+    statusTicket, onFirst,
   } = options;
   const proxy = statusTicket ? "/api/plugins/anima-rag/proxy/status" : "/api/plugins/anima-rag/proxy/forward";
   const stWindow = /** @type {any} */ (window);
@@ -131,7 +131,13 @@ async function proxyFetch(targetUrl, options = {}) {
           body,
           isStream: false,
         }),
+        ...(onFirst && { xhr() {
+          const xhr = new window.XMLHttpRequest();
+          xhr.addEventListener('progress', () => { if (xhr.status >= 200 && xhr.status < 300) onFirst(); }, { once: true });
+          return xhr;
+        } }),
         success: function (/** @type {any} */ data) {
+          onFirst?.();
           finish(() => {
             resolve({
               ok: true,
@@ -233,6 +239,7 @@ async function proxyFetch(targetUrl, options = {}) {
             handledLength = xhr.responseText.length;
 
             if (newText && streamController) {
+              if (handledLength === newText.length) onFirst?.();
               // 编码为 Uint8Array (与原生 Fetch 流保持数据类型一致)
               streamController.enqueue(new TextEncoder().encode(newText));
             }
@@ -1606,6 +1613,7 @@ export async function generateText(
       headers: headers,
       body: requestBody,
       isStream: stream,
+      onFirst: requestOptions?.onFirst,
       statusTicket: requestOptions?.statusTicket,
       signal,
     });
@@ -1620,9 +1628,7 @@ export async function generateText(
           ? await response.json()
           : await response.text();
       } catch (e) {}
-      throw new Error(
-        formatApiError(response.status, rawError, response.statusText),
-      );
+      throw Object.assign(new Error(formatApiError(response.status, rawError, response.statusText)), { status: response.status });
     }
 
     let text = "";
@@ -1786,6 +1792,7 @@ export async function generateText(
       },
       body: requestBody,
       isStream: !!stream,
+      onFirst: requestOptions?.onFirst,
       statusTicket: requestOptions?.statusTicket,
       signal,
     });
@@ -1796,7 +1803,7 @@ export async function generateText(
       const errText = await response.text();
 
       // 抛出带有状态码的错误，这样 toastr 就能显示 "401: Invalid Key"
-      throw new Error(formatApiError(response.status, errText));
+      throw Object.assign(new Error(formatApiError(response.status, errText)), { status: response.status });
     }
 
     // ==========================================

@@ -11,7 +11,7 @@ export function planStatus({ last, index, current, version }, message, complete)
   return { op: service, index, version };
 }
 
-export function createStatusPilot({ context, message, complete, eligible, execute, configured }) {
+export function createStatusPilot({ context, message, complete, eligible, execute, configured, recover }) {
   let mode = 'disabled';
   let registry, revoke, unregister, comparison, session, registration;
   let pending = 0;
@@ -41,7 +41,8 @@ export function createStatusPilot({ context, message, complete, eligible, execut
     const key = registration = Symbol();
     const live = () => registration === key && !!session;
     unregister = context().registerBackgroundEffect?.(service, () => live() && configured(),
-      effect => live() ? dispatch(effect) : Promise.resolve(false));
+      effect => live() ? dispatch(effect) : Promise.resolve(false),
+      recover && ((effect, data) => live() && configured() && recover({ ...effect, signal: session.signal }, data)));
   }
 
   function activate({ dispose, listen, signal }) {

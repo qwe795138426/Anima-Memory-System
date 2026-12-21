@@ -35,7 +35,7 @@ for (const mode of ['switch', 'edit', 'draft', 'unchanged']) {
   });
 }
 
-function setup() {
+function setup(overrides = {}) {
   const src = readFileSync(new URL('../scripts/status_logic.js', import.meta.url), 'utf8');
   const start = src.indexOf('async function triggerStatusUpdate(');
   const code = src.slice(start, src.indexOf('\n}', start) + 2);
@@ -51,8 +51,34 @@ function setup() {
     validateStatusData: data => data, showStatusChangeToast: noop, isStatusAbortError: () => false,
     showStatusErrorToast: noop, saveStatusToMessage: async () => { writes.push(ctx.characterId); },
   };
+  Object.assign(scope, overrides);
   const run = Function(...Object.keys(scope), `return ${code}`)(...Object.values(scope));
   return { ctx, run, pending, writes };
+}
+
+for (const mode of ['format', 'http', 'invalid', 'network', 'empty', 'unchanged']) {
+  test('status reports ' + mode + ' once without retry, staging or writing', async () => {
+    let paid = 0;
+    const reports = [];
+    const { ctx, run, writes } = setup({
+      window: { dispatchEvent() {}, _: {}, Zod: { z: {} } },
+      generateText: async (_messages, _purpose, _config, options) => {
+        paid++;
+        if (mode === 'http') throw Object.assign(new Error('sensitive'), { status: 429 });
+        if (mode === 'network') throw Error('sensitive');
+        options.onFirst(); options.onFirst();
+        return { empty: '', format: 'not-json', invalid: '{"updates":{"hp":5}}', unchanged: '{"updates":{}}' }[mode];
+      },
+      validateStatusData: () => { throw Error('invalid input'); },
+    });
+    const effect = { index: 0, last: ctx.chat[0], current: () => true, async begin() {},
+      report: async (stage, code) => { reports.push([stage, code]); }, checkpoint: () => assert.fail('unexpected staging') };
+    assert.equal(await run(0, { effect }), mode === 'unchanged');
+    assert.deepEqual(reports.at(-1), [mode, mode === 'http' ? 429 : undefined]);
+    assert.equal(reports.filter(([stage]) => stage === 'first').length, ['network', 'http'].includes(mode) ? 0 : 1);
+    assert.equal(paid, 1);
+    assert.deepEqual(writes, []);
+  });
 }
 
 for (const mode of ['switch', 'edit', 'swipe', 'replace']) {

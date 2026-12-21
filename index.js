@@ -37,6 +37,7 @@ import {
   checkInitialGreetingStatus,
   checkReplyIntegrity,
   syncStatusToWorldBook,
+  saveStatusToMessage,
   saveSettingsToCharacterCard,
 } from "./scripts/status_logic.js";
 import { initToolsSettings } from "./scripts/tools.js";
@@ -419,6 +420,12 @@ export function inspectStatusPilot() {
         message: () => window.TavernHelper?.getChatMessages(-1)?.[0],
         configured: () => !!getStatusSettings()?.status_enabled,
         complete: checkReplyIntegrity, eligible, execute: handleStatusUpdate,
+        recover: async (effect, data) => {
+          const saved = await saveStatusToMessage(effect.index, { anima_data: data }, 'recovery', effect);
+          if (!saved || !effect.current()) return false;
+          window.dispatchEvent(new CustomEvent('anima:status_updated', { detail: { msgId: effect.index } }));
+          return true;
+        },
       });
       // Never resume a previously managed mode on the legacy paid path.
       if (resumeMode === 'legacy') statusPilot.setMode('legacy');

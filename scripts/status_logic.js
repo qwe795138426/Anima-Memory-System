@@ -643,13 +643,30 @@ export async function triggerStatusUpdate(targetMsgId, options = {}) {
     throwIfStatusSyncAborted(signal);
     if (effect) await effect.begin();
     if (!ownsTurn()) return false;
-    const responseText = await generateText(messages, "status", null, {
-      signal,
-      statusTicket: effect?.pilot ? effect.dispatchTicket() : undefined,
-    });
+    // Reserve time for validation and the chat ACK within the five-minute lease.
+    const timeout = effect?.report ? AbortSignal.timeout(270000) : null;
+    let first, responseText;
+    try {
+      responseText = await generateText(messages, "status", null, {
+        signal: timeout ? AbortSignal.any(signal ? [signal, timeout] : [timeout]) : signal,
+        onFirst: effect?.report ? () => { first ??= effect.report('first'); } : undefined,
+        statusTicket: effect?.pilot ? effect.dispatchTicket() : undefined,
+      });
+    } catch (error) {
+      await first;
+      const status = error?.status;
+      const stage = timeout?.aborted ? 'timeout' : signal?.aborted ? 'cancelled'
+        : status >= 400 ? 'http' : status === 0 ? 'network' : error?.message === '回复内容为空' ? 'empty'
+        : error?.message === '内容不完整或解析错误' || status === 200 ? 'format'
+        : error?.message?.startsWith('API 业务错误') ? 'http' : 'network';
+      await effect?.report?.(stage, status);
+      throw error;
+    }
+    await first;
     if (settle && !await settle()) return false;
     if (!ownsTurn()) return false;
-    if (effect?.pilot) await effect.progress("received");
+    if (effect?.report) await effect.report('received');
+    else if (effect?.pilot) await effect.progress("received");
     throwIfStatusSyncAborted(signal);
     if (!ownsTurn()) return false;
     /* 测试样本
@@ -673,20 +690,27 @@ export async function triggerStatusUpdate(targetMsgId, options = {}) {
       typeof responseText !== "string" ||
       responseText.trim().length === 0
     ) {
+      await effect?.report?.('empty');
       console.warn("[Anima] 🛑 副API返回内容为空，停止更新。");
       forceRefreshUI();
       return false; // ❌ 终止：不写入
     }
 
     // 3. 解析 JSON
-    const rawResult = extractJsonResult(responseText);
+    let rawResult;
+    try { rawResult = extractJsonResult(responseText); }
+    catch (error) {
+      await effect?.report?.('format');
+      throw error;
+    }
     const payload =
       Array.isArray(rawResult) && rawResult.length > 0
         ? rawResult[0]
         : rawResult;
 
     // 4. JSON 完整性检查
-    if (!payload) {
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+      await effect?.report?.('format');
       console.warn("[Anima] ❌ JSON 解析失败 (payload为空)，停止更新。");
       forceRefreshUI();
       return false; // ❌ 终止：不写入
@@ -694,6 +718,7 @@ export async function triggerStatusUpdate(targetMsgId, options = {}) {
 
     // 防止模型返回了报错信息 (例如 { "error": "..." })
     if (payload.error || payload.code || payload.detail) {
+      await effect?.report?.('http');
       console.error("[Anima] 副 API 返回错误，停止更新");
       forceRefreshUI();
       return false; // ❌ 终止：不写入
@@ -702,7 +727,13 @@ export async function triggerStatusUpdate(targetMsgId, options = {}) {
     // 5. 获取更新内容
     // 注意：这里我们只取 updates。如果模型直接返回了全量状态，extractJsonResult 可能会处理，
     // 但为了逻辑安全，我们假设 payload.updates 才是增量。
-    const updates = payload.updates || payload;
+    const updates = Object.hasOwn(payload, 'updates') ? payload.updates : payload;
+    if (!updates || typeof updates !== 'object' || Array.isArray(updates)) {
+      await effect?.report?.('format');
+      forceRefreshUI();
+      return false;
+    }
+    await effect?.report?.('parsed');
 
     // 🔥【关键修复 Q1】空更新拦截
     // 如果 updates 为空对象，说明无需变更。
@@ -712,6 +743,7 @@ export async function triggerStatusUpdate(targetMsgId, options = {}) {
       console.log(
         "[Anima] ⚠️ 检测到空更新 (No Changes)，保持继承状态，不执行写入。",
       );
+      await effect?.report?.('unchanged');
       forceRefreshUI(); // 刷新 UI 以去除加载状态
       return true; // ✅ 流程结束
     }
@@ -728,12 +760,13 @@ export async function triggerStatusUpdate(targetMsgId, options = {}) {
 
     // 7. Zod 校验
     try {
-      if (effect?.pilot && (!(window.z ?? window.Zod?.z) || !window._)) throw Error("缺少状态校验库");
+      if ((effect?.pilot || effect?.checkpoint) && (!(window.z ?? window.Zod?.z) || !window._)) throw Error("缺少状态校验库");
       candidateData = validateStatusData(candidateData, oldAnimaData);
       console.log("[Anima] Zod 校验通过 ✅");
       if (!effect?.pilot) showStatusChangeToast(updates);
     } catch (validationError) {
-      if (effect?.pilot) await effect.progress("invalid");
+      if (effect?.report) await effect.report('invalid');
+      else if (effect?.pilot) await effect.progress("invalid");
       console.error("[Anima] 状态校验未通过");
       if (window.toastr) {
         window.toastr.error(
@@ -749,13 +782,15 @@ export async function triggerStatusUpdate(targetMsgId, options = {}) {
       console.log(
         "[Anima] 🛑 状态数值无实质变化 (Data Unchanged)，跳过写入操作。",
       );
+      await effect?.report?.('unchanged');
       forceRefreshUI(); // 移除加载动画
       return true; // 视为成功，但不产生副作用
     }
     // 8. 📝 最终写入 (只有这一行代码会修改数据库)
     throwIfStatusSyncAborted(signal);
     if (!ownsTurn()) return false;
-    if (effect?.pilot) await effect.progress("commit");
+    if (effect?.checkpoint) await effect.checkpoint(candidateData);
+    else if (effect?.pilot) await effect.progress("commit");
     if (effect) await effect.check();
     if (!ownsTurn()) return false;
     const saved = await saveStatusToMessage(targetMsgId, { anima_data: candidateData }, "auto", effect);
@@ -1049,6 +1084,8 @@ export async function saveStatusToMessage(
       await effect.check();
       if (!ownsTurn() || !effect.current() || effect.signal?.aborted || !fullStatusData.anima_data) return false;
       const data = { ...window.TavernHelper.getVariables({ type: 'message', message_id: msgId }), ...fullStatusData };
+      await effect.report?.('save');
+      if (!ownsTurn() || !effect.current()) return false;
       const patch = effect.prepareStatus(fullStatusData.anima_data);
       await window.TavernHelper.setChatMessages([{ message_id: msgId, data, message: patch.message }], { refresh: 'none' });
       if (!ownsChat() || effect.signal?.aborted || !patch.canSave()) return false;
@@ -1059,6 +1096,8 @@ export async function saveStatusToMessage(
       // only its exact saved snapshot can confirm that case.
       if (saved === false || (saved !== true && !confirmed?.()) || !ownsChat() || !effect.current()) return false;
       await effect.check();
+      if (!effect.current()) return false;
+      await effect.report?.('written');
       if (!effect.current()) return false;
       // The helper's redraw API also schedules a save. Use the host renderer
       // when available so an acknowledged write doesn't enqueue another one.
@@ -1104,6 +1143,8 @@ export async function saveStatusToMessage(
     }
     // ============================================================
     if (effect) {
+      if (!effect.current()) return false;
+      await effect.report?.('worldbook');
       if (!effect.current()) return false;
       await syncStatusToWorldBook(null, true, effect);
       await effect.check();
