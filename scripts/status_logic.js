@@ -641,12 +641,15 @@ export async function triggerStatusUpdate(targetMsgId, options = {}) {
     if (!ownsTurn() || !messages?.length) return false;
     // 1. 请求 API
     throwIfStatusSyncAborted(signal);
-    if (effect) await effect.begin();
+    if (effect?.needsValidation) {
+      if (!options.recovered?.updates) return false;
+      await effect.check();
+    } else if (effect) await effect.begin();
     if (!ownsTurn()) return false;
     // Only the caller can cancel this request. The host renews its local receipt separately.
     let first, responseText;
     try {
-      responseText = await generateText(messages, "status", null, {
+      responseText = effect?.needsValidation ? JSON.stringify(options.recovered) : await generateText(messages, "status", null, {
         signal,
         onFirst: effect?.report ? () => { first ??= effect.report('first'); } : undefined,
         statusTicket: effect?.pilot ? effect.dispatchTicket() : undefined,
@@ -759,7 +762,7 @@ export async function triggerStatusUpdate(targetMsgId, options = {}) {
 
     // 7. Zod 校验
     try {
-      if ((effect?.pilot || effect?.checkpoint) && (!(window.z ?? window.Zod?.z) || !window._)) throw Error("缺少状态校验库");
+      if ((effect?.pilot || effect?.checkpoint || effect?.needsValidation) && (!(window.z ?? window.Zod?.z) || !window._)) throw Error("缺少状态校验库");
       candidateData = validateStatusData(candidateData, oldAnimaData);
       console.log("[Anima] Zod 校验通过 ✅");
       if (!effect?.pilot) showStatusChangeToast(updates);

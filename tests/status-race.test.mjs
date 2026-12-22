@@ -56,6 +56,24 @@ function setup(overrides = {}) {
   return { ctx, run, pending, writes };
 }
 
+for (const valid of [true, false]) {
+  test(`detached status revalidates locally with no model call: ${valid}`, async () => {
+    let paid = 0, checks = 0, validated = 0;
+    const { ctx, run, writes } = setup({
+      window: { dispatchEvent() {}, _: {}, Zod: { z: {} } },
+      generateText: () => { paid++; throw Error('unexpected request'); },
+      validateStatusData: data => { validated++; if (!valid) throw Error('invalid'); return data; },
+    });
+    const effect = { needsValidation: true, index: 0, last: ctx.chat[0], current: () => true,
+      async check() { checks++; }, async report() {} };
+    await run(0, { effect, recovered: { updates: { hp: 4 } } });
+    assert.equal(paid, 0);
+    assert.equal(validated, 1);
+    assert.equal(checks, valid ? 2 : 1);
+    assert.deepEqual(writes, valid ? [0] : []);
+  });
+}
+
 test('automatic status passes through the caller signal without creating a deadline', async () => {
   const owner = new AbortController();
   let observed, calls = 0;

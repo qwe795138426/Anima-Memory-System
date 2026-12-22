@@ -379,7 +379,7 @@ export async function requestSummaryFromAPI(
   console.log("[Anima] 总结输入条数", finalMessages.length);
 
   if (effect) await effect.begin();
-  return await generateText(finalMessages, "llm");
+  return await generateText(finalMessages, "llm", null, { purpose: 'summary' });
 }
 
 function getMetaKeyId() {

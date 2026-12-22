@@ -38,6 +38,7 @@ import {
   checkReplyIntegrity,
   syncStatusToWorldBook,
   saveStatusToMessage,
+  triggerStatusUpdate,
   saveSettingsToCharacterCard,
 } from "./scripts/status_logic.js";
 import { initToolsSettings } from "./scripts/tools.js";
@@ -421,6 +422,7 @@ export function inspectStatusPilot() {
         configured: () => !!getStatusSettings()?.status_enabled,
         complete: checkReplyIntegrity, eligible, execute: handleStatusUpdate,
         recover: async (effect, data) => {
+          if (effect.needsValidation) return triggerStatusUpdate(effect.index, { effect, signal: effect.signal, recovered: data });
           const saved = await saveStatusToMessage(effect.index, { anima_data: data }, 'recovery', effect);
           if (!saved || !effect.current()) return false;
           window.dispatchEvent(new CustomEvent('anima:status_updated', { detail: { msgId: effect.index } }));

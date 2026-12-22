@@ -92,7 +92,7 @@ function attachAbortHandler(signal, onAbort) {
 /**
  * 🌐 纯后端代理请求函数
  * @param {string} targetUrl - 目标地址
- * @param {{method?: string, headers?: Record<string, string>, body?: any, isStream?: boolean, signal?: AbortSignal, statusTicket?: object, onFirst?: () => void}} [options={}] - 请求配置
+ * @param {{method?: string, headers?: Record<string, string>, body?: any, isStream?: boolean, signal?: AbortSignal, statusTicket?: object, purpose?: string, onFirst?: () => void}} [options={}] - 请求配置
  */
 async function proxyFetch(targetUrl, options = {}) {
   const {
@@ -125,7 +125,7 @@ async function proxyFetch(targetUrl, options = {}) {
         type: "POST",
         contentType: "application/json",
         data: JSON.stringify({
-          statusTicket, targetUrl,
+          statusTicket, targetUrl, purpose: options.purpose,
           method,
           headers,
           body,
@@ -200,7 +200,7 @@ async function proxyFetch(targetUrl, options = {}) {
       type: "POST",
       contentType: "application/json",
       data: JSON.stringify({
-        statusTicket, targetUrl,
+        statusTicket, targetUrl, purpose: options.purpose,
         method,
         headers,
         body,
@@ -1613,6 +1613,7 @@ export async function generateText(
       headers: headers,
       body: requestBody,
       isStream: stream,
+      purpose: purpose === 'status' ? 'status' : requestOptions?.purpose,
       onFirst: requestOptions?.onFirst,
       statusTicket: requestOptions?.statusTicket,
       signal,
@@ -1792,6 +1793,7 @@ export async function generateText(
       },
       body: requestBody,
       isStream: !!stream,
+      purpose: purpose === 'status' ? 'status' : requestOptions?.purpose,
       onFirst: requestOptions?.onFirst,
       statusTicket: requestOptions?.statusTicket,
       signal,
