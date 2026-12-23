@@ -61,6 +61,65 @@ function getStContext() {
   return window.SillyTavern.getContext();
 }
 
+// Only evidence recorded at the local branch may classify an exception.
+const apiFailures = new WeakMap();
+function apiError(error, reason, status = undefined) {
+  apiFailures.set(error, Object.freeze({ reason, status }));
+  return error;
+}
+
+/** @param {unknown} error Original failure; never read its message or status. */
+export function apiEvidence(error) {
+  return apiFailures.get(error);
+}
+
+const fallback = {
+  key: '缺少接口密钥，请检查接口设置', key_format: '密钥含非法字符', address: '接口地址含非法字符',
+  timeout: '等待超时，请核对当前状态', network: '连接异常', format: '响应格式错误', invalid: '校验失败', dependency: '缺少校验库',
+  empty: '响应为空', helper: '等待助手超时，请检查依赖扩展', library: '本地库加载失败，请检查扩展文件',
+  prompt: '提示词为空，请检查校准设置', storage: '写入未确认', http: '接口错误', conflict: '状态冲突', failed: '操作失败',
+};
+
+/**
+ * Only the owner of a managed operation displays its final notice. Old hosts
+ * get the same fixed cause here; a broken bridge cannot change settlement.
+ * @param {string} stage Local operation
+ * @param {{effect?:object, reason?:string, error?:unknown, response?:XMLHttpRequest, outcome?:string, notify?:Function}} options Evidence
+ */
+export function reportAnimaFailure(stage, { effect, reason = 'failed', error, response, outcome = 'unknown', notify } = {}) {
+  const evidence = apiEvidence(error);
+  reason = evidence?.reason ?? reason;
+  if (['key', 'key_format', 'address', 'helper', 'library'].includes(reason)) outcome = 'not_sent';
+  const input = { stage, reason, outcome, response };
+  let text;
+  try {
+    if (effect?.diagnose?.(input) === true) return;
+    text = getStContext().runtimeErrors?.report(input);
+  } catch { /* Older host or detached page. */ }
+  try {
+    const label = { database: '向量接口', deletion: '向量删除', status: '状态', calibration: '状态校准', summary: '总结', check: '连接检查', load: '启动' }[stage] ?? '辅助请求';
+    const status = evidence?.status;
+    const http = Number.isInteger(status) && status >= 100 && status <= 599 ? ` HTTP ${status}${status === 429 ? ' (rate limited)' : ''}` : '';
+    const cost = outcome === 'unknown' ? '，可能已计费，请核对用量，勿重复提交' : '';
+    const cause = Object.hasOwn(fallback, reason) ? fallback[reason] : fallback.failed;
+    const action = stage === 'database' || stage === 'deletion' ? '，请核对数据库' : '';
+    const message = text ?? `${typeof label === 'string' ? label : '辅助请求'}${http}：${cause}${action}${cost}`;
+    if (notify) notify(message);
+    else window.toastr?.error(message);
+  } catch { /* UI teardown cannot replace the original result. */ }
+}
+
+// Preserve the historical exception for API consumers, separately from safe UI evidence.
+function proxyError(response, body) {
+  const status = response.status;
+  const error = Object.assign(new Error(formatApiError(status, body, response.statusText)), { status });
+  return apiError(error, status === 0 ? 'network' : status >= 400 ? 'http' : 'format', status);
+}
+
+function captureResponse(trace, xhr) {
+  try { if (trace) trace.response = xhr; } catch { /* Optional diagnostics must not block dispatch. */ }
+}
+
 function createAbortError() {
   if (typeof DOMException !== "undefined") {
     return new DOMException("请求已取消", "AbortError");
@@ -92,7 +151,7 @@ function attachAbortHandler(signal, onAbort) {
 /**
  * 🌐 纯后端代理请求函数
  * @param {string} targetUrl - 目标地址
- * @param {{method?: string, headers?: Record<string, string>, body?: any, isStream?: boolean, signal?: AbortSignal, statusTicket?: object, purpose?: string, onFirst?: () => void}} [options={}] - 请求配置
+ * @param {{method?: string, headers?: Record<string, string>, body?: any, isStream?: boolean, signal?: AbortSignal, statusTicket?: object, trace?: object, purpose?: string, onFirst?: () => void}} [options={}] - 请求配置
  */
 async function proxyFetch(targetUrl, options = {}) {
   const {
@@ -131,9 +190,10 @@ async function proxyFetch(targetUrl, options = {}) {
           body,
           isStream: false,
         }),
-        ...(onFirst && { xhr() {
+        ...((onFirst || options.trace) && { xhr() {
           const xhr = new window.XMLHttpRequest();
-          xhr.addEventListener('progress', () => { if (xhr.status >= 200 && xhr.status < 300) onFirst(); }, { once: true });
+          captureResponse(options.trace, xhr);
+          if (onFirst) xhr.addEventListener('progress', () => { if (xhr.status >= 200 && xhr.status < 300) onFirst(); }, { once: true });
           return xhr;
         } }),
         success: function (/** @type {any} */ data) {
@@ -208,6 +268,7 @@ async function proxyFetch(targetUrl, options = {}) {
       }),
       xhr: function () {
         const xhr = new window.XMLHttpRequest();
+        captureResponse(options.trace, xhr);
 
         // 1. 监听 HTTP 状态 (当后端 Headers 响应完毕时触发)
         xhr.addEventListener("readystatechange", function () {
@@ -280,7 +341,7 @@ async function proxyFetch(targetUrl, options = {}) {
         } else {
           // 如果是半路断网，向流抛出异常
           if (streamController)
-            streamController.error(new Error("Stream terminated early"));
+            streamController.error(apiError(new Error("Stream terminated early"), "network"));
           finish();
         }
       },
@@ -1064,6 +1125,7 @@ function bindLogic(type) {
       btnTest.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i> 请求中...`;
       btnTest.disabled = true; // 🟢 VS Code 现在不会报错了
 
+      const trace = {};
       try {
         // ============================
         // 🟢 分支 A: RAG 模型 (走后端测试)
@@ -1078,6 +1140,7 @@ function bindLogic(type) {
           };
 
           const res = await proxyFetch(currentUrl, {
+            trace,
             method: "POST",
             headers: {
               "Content-Type": "application/json",
@@ -1086,21 +1149,9 @@ function bindLogic(type) {
             body: configPayload,
           });
 
-          if (!res.ok) {
-            const errText = await res.text();
-            throw new Error(
-              `Rerank 报错: ${formatApiError(res.status, errText)}`,
-            );
-          }
-
-          const data = await res.json();
-          // 如果返回结构里有 results 数组，说明完全跑通了标准格式
-          const firstScore = data.results?.[0]?.relevance_score || "成功获取";
-          if (window.toastr)
-            window.toastr.success(
-              `测试成功! 返回相关性首位得分: ${firstScore}`,
-              "Rerank 系统",
-            );
+          if (!res.ok) throw proxyError(res, await res.text());
+          await res.json();
+          window.toastr?.success("连接成功");
         } else if (type === "rag") {
           const configPayload = {
             source: currentSource,
@@ -1110,28 +1161,21 @@ function bindLogic(type) {
           };
 
           // ✨ 使用 ST 全局的 jQuery 发送请求，它会自动带上 CSRF Token
-          const data = await new Promise((resolve, reject) => {
+          await new Promise((resolve, reject) => {
             // @ts-ignore
             $.ajax({
               type: "POST",
               url: "/api/plugins/anima-rag/test_connection",
+              xhr: () => (trace.response = new window.XMLHttpRequest()),
               data: JSON.stringify({ apiConfig: configPayload }),
               contentType: "application/json",
               success: function (response) {
                 resolve(response);
               },
-              error: function (jqXHR, textStatus, errorThrown) {
-                // 尝试获取后端返回的具体错误信息
-                const errMsg =
-                  jqXHR.responseText || errorThrown || "连接请求被拒绝";
-                reject(new Error(errMsg));
-              },
+              error: jqXHR => reject(apiError(new Error('连接失败'), jqXHR.status ? 'http' : 'network', jqXHR.status)),
             });
           });
-
-          // 成功后的处理逻辑保持不变
-          if (window.toastr)
-            window.toastr.success(data.message, "RAG 连接成功");
+          window.toastr?.success("连接成功");
         }
 
         // ============================
@@ -1151,27 +1195,11 @@ function bindLogic(type) {
           const testPrompt = [{ role: "user", content: "Hi" }];
 
           // 调用 generateText
-          const reply = await generateText(testPrompt, type, tempConfig);
-
-          if (window.toastr) {
-            const shortReply =
-              reply.length > 30 ? reply.substring(0, 30) + "..." : reply;
-            window.toastr.success(
-              `连接成功！回复: ${shortReply}`,
-              "Anima System",
-            );
-          }
+          await generateText(testPrompt, type, tempConfig, { trace });
+          window.toastr?.success("连接成功");
         }
-      } catch (e) {
-        let errorMsg = cleanErrorMessage(e.message || "未知错误");
-        // 简单美化一下常见错误
-        if (errorMsg.includes("401")) errorMsg = "401 鉴权失败 (请检查 Key)";
-        if (errorMsg.includes("404")) errorMsg = "404 路径错误 (请检查 URL)";
-        if (errorMsg.includes("400"))
-          errorMsg = "400 请求参数错误 (请检查模型名)";
-
-        if (window.toastr)
-          window.toastr.error(`连接失败: ${errorMsg}`, "Anima System");
+      } catch (error) {
+        reportAnimaFailure('check', { error, response: trace.response });
       } finally {
         btnTest.innerHTML = originalHtml;
         btnTest.disabled = false;
@@ -1195,6 +1223,7 @@ function bindLogic(type) {
       btnConnect.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i> 连接中...`;
       btnConnect.disabled = true;
 
+      const trace = {};
       try {
         let models = [];
 
@@ -1221,13 +1250,11 @@ function bindLogic(type) {
             fetchUrl = `https://generativelanguage.googleapis.com/v1beta/models?key=${key}`;
           }
 
-          const res = await proxyFetch(fetchUrl, { headers });
+          const res = await proxyFetch(fetchUrl, { headers, trace });
 
           if (!res.ok) {
             const errText = await res.text();
-            throw new Error(
-              `Google 连接失败: ${formatApiError(res.status, errText)}`,
-            );
+            throw proxyError(res, errText);
           }
 
           const data = await res.json();
@@ -1250,6 +1277,7 @@ function bindLogic(type) {
           }
 
           const directResponse = await proxyFetch(`${modelsFetchUrl}/models`, {
+            trace,
             method: "GET",
             headers: {
               Authorization: `Bearer ${key}`,
@@ -1266,9 +1294,7 @@ function bindLogic(type) {
             }
           } else {
             const errText = await directResponse.text();
-            throw new Error(
-              `获取模型失败: ${formatApiError(directResponse.status, errText)}`,
-            );
+            throw proxyError(directResponse, errText);
           }
 
           if (!models || models.length === 0) {
@@ -1287,12 +1313,8 @@ function bindLogic(type) {
           });
           selectModel.value = models[0];
         }
-      } catch (/** @type {any} */ e) {
-        let errorMsg = cleanErrorMessage(e.message || "未知错误");
-        if (e.status === 403) errorMsg = "403 Forbidden: 检查 Key 或白名单";
-        else if (e.responseText)
-          errorMsg = formatApiError(e.status, e.responseText);
-        if (window.toastr) window.toastr.error(errorMsg);
+      } catch (error) {
+        reportAnimaFailure('check', { error, response: trace.response, outcome: 'failed' });
       } finally {
         btnConnect.innerHTML = originalHtml;
         btnConnect.disabled = false;
@@ -1469,27 +1491,28 @@ export async function generateText(
 
   const config = overrideConfig || getAnimaConfig().api[purpose];
 
-  if (!config || !config.key) {
+  if (!config) throw apiError(new Error("缺少接口配置"), "key");
+  if (!config.key) {
     if (config.source !== "openai" && config.source !== "google") {
       // 允许无 key
     } else {
-      throw new Error(
+      throw apiError(new Error(
         `未配置 ${purpose.toUpperCase()} 的 API Key 或 URL (请检查设置面板)`,
-      );
+      ), "key");
     }
   }
 
   const { source, key, model, stream } = config;
   let { url } = config;
   if (key && /[^\x20-\x7E]/.test(key)) {
-    throw new Error(
+    throw apiError(new Error(
       "API Key 包含非法字符（如中文标点或全角空格），请重新检查！",
-    );
+    ), "key_format");
   }
   if (url && /[^\x20-\x7E]/.test(url)) {
-    throw new Error(
+    throw apiError(new Error(
       "API URL 包含非法字符（如中文标点或全角空格），请重新检查！",
-    );
+    ), "address");
   }
   // 获取高级参数 (赋予默认值以防万一)
   const temperature = Number(config.temperature ?? 1.0);
@@ -1616,6 +1639,7 @@ export async function generateText(
       purpose: purpose === 'status' ? 'status' : requestOptions?.purpose,
       onFirst: requestOptions?.onFirst,
       statusTicket: requestOptions?.statusTicket,
+      trace: requestOptions?.trace,
       signal,
     });
 
@@ -1629,7 +1653,7 @@ export async function generateText(
           ? await response.json()
           : await response.text();
       } catch (e) {}
-      throw Object.assign(new Error(formatApiError(response.status, rawError, response.statusText)), { status: response.status });
+      throw proxyError(response, rawError);
     }
 
     let text = "";
@@ -1643,7 +1667,7 @@ export async function generateText(
         throwIfAborted(signal);
       } catch (e) {
         if (e?.name === "AbortError") throw e;
-        throw new Error("内容不完整或解析错误");
+        throw apiError(new Error("内容不完整或解析错误"), "format");
       }
 
       text = data.candidates?.[0]?.content?.parts?.[0]?.text;
@@ -1651,7 +1675,7 @@ export async function generateText(
         text =
           data.choices?.[0]?.message?.content || data.choices?.[0]?.text;
       }
-      if (!text) throw new Error("回复内容为空");
+      if (!text) throw apiError(new Error("回复内容为空"), "empty");
     } else {
       // 2. 流式：使用 Reader 消费流并按 SSE 格式 (Server-Sent Events) 解析
       const reader = response.body.getReader();
@@ -1697,7 +1721,7 @@ export async function generateText(
                 if (chunkText) text += chunkText;
               }
             } catch {
-              throw new Error("内容不完整或解析错误");
+              throw apiError(new Error("内容不完整或解析错误"), "format");
             }
           }
           // 兼容非 SSE 格式（有些直连网关可能返回原生的数组流）
@@ -1708,7 +1732,7 @@ export async function generateText(
                 data.candidates?.[0]?.content?.parts?.[0]?.text;
               if (chunkText) text += chunkText;
             } catch (e) {
-              throw new Error("内容不完整或解析错误");
+              throw apiError(new Error("内容不完整或解析错误"), "format");
             }
           }
         }
@@ -1727,7 +1751,7 @@ export async function generateText(
               data.candidates?.[0]?.content?.parts?.[0]?.text;
             if (chunkText) text += chunkText;
           } catch (e) {
-            throw new Error("内容不完整或解析错误");
+            throw apiError(new Error("内容不完整或解析错误"), "format");
           }
         }
       } else if (residual.startsWith("[") || residual.startsWith("{")) {
@@ -1736,12 +1760,12 @@ export async function generateText(
           const chunkText = data.candidates?.[0]?.content?.parts?.[0]?.text;
           if (chunkText) text += chunkText;
         } catch (e) {
-          throw new Error("内容不完整或解析错误");
+          throw apiError(new Error("内容不完整或解析错误"), "format");
         }
       }
     }
 
-    if (!text) throw new Error("回复内容为空");
+    if (!text) throw apiError(new Error("回复内容为空"), "empty");
     return text;
   }
 
@@ -1796,6 +1820,7 @@ export async function generateText(
       purpose: purpose === 'status' ? 'status' : requestOptions?.purpose,
       onFirst: requestOptions?.onFirst,
       statusTicket: requestOptions?.statusTicket,
+      trace: requestOptions?.trace,
       signal,
     });
 
@@ -1804,8 +1829,7 @@ export async function generateText(
     if (!response.ok) {
       const errText = await response.text();
 
-      // 抛出带有状态码的错误，这样 toastr 就能显示 "401: Invalid Key"
-      throw Object.assign(new Error(formatApiError(response.status, errText)), { status: response.status });
+      throw proxyError(response, errText);
     }
 
     // ==========================================
@@ -1821,14 +1845,14 @@ export async function generateText(
         throwIfAborted(signal);
       } catch (e) {
         if (e?.name === "AbortError") throw e;
-        throw new Error("内容不完整或解析错误");
+        throw apiError(new Error("内容不完整或解析错误"), "format");
       }
 
       // 🔥【新增】优先检查厂商返回的错误信息
       // 很多中转站或 API 会返回 200 OK 但 body 里包含 error
       if (data.error) {
         const errorMsg = cleanErrorMessage(data.error);
-        throw new Error(`API 业务错误: ${errorMsg}`);
+        throw apiError(new Error(`API 业务错误: ${errorMsg}`), "http");
       }
 
       const choice = data.choices?.[0];
@@ -1841,7 +1865,7 @@ export async function generateText(
       // 🔥 2. HTTP 200 但内容为空的处理
       if (!content) {
         // 交给调用方统一展示错误，避免同一个 API 错误弹出多次。
-        throw new Error("回复内容为空");
+        throw apiError(new Error("回复内容为空"), "empty");
       }
       return content;
     }
@@ -1880,7 +1904,7 @@ export async function generateText(
               json.content;
             if (content) fullText += content;
           } catch (e) {
-            throw new Error("内容不完整或解析错误");
+            throw apiError(new Error("内容不完整或解析错误"), "format");
           }
         }
       }
@@ -1898,12 +1922,12 @@ export async function generateText(
             json.content;
           if (content) fullText += content;
         } catch (e) {
-          throw new Error("内容不完整或解析错误");
+          throw apiError(new Error("内容不完整或解析错误"), "format");
         }
       }
     }
 
-    if (!fullText) throw new Error("回复内容为空");
+    if (!fullText) throw apiError(new Error("回复内容为空"), "empty");
     return fullText;
   }
 }

@@ -1,5 +1,5 @@
 // 引入各个页面的管理器
-import { initApiSettings } from "./scripts/api.js";
+import { initApiSettings, reportAnimaFailure } from "./scripts/api.js";
 import { initStatusSettings, refreshStatusPanel, cancelStatusRefresh } from "./scripts/status.js";
 import {
   initSummarySettings,
@@ -1376,7 +1376,7 @@ export function inspectStatusPilot() {
         try {
           if (statusAllowed && statusPilot.enabled()) await handleStatusUpdate(); // 旧宿主或群聊
         } catch (e) {
-          console.error("[Anima] Post-generation status update failed:", e);
+          if (!statusSession?.aborted) reportAnimaFailure('status', { error: e });
         }
       });
 
@@ -1497,11 +1497,8 @@ export function inspectStatusPilot() {
         console.log(`[Anima] ✅ 库加载成功: ${relativePath}`);
         resolve();
       };
-      script.onerror = (e) => {
-        console.error(`[Anima] ❌ 本地库加载失败 (404): ${finalUrl}`);
-        console.error(
-          `请检查：文件是否位于 C:\\AI\\SillyTavern\\public\\scripts\\extensions\\third-party\\Anima-Memory-System\\lib\\${relativePath}`,
-        );
+      script.onerror = () => {
+        reportAnimaFailure('load', { reason: 'library' });
         resolve();
       };
       document.head.appendChild(script);
@@ -1545,7 +1542,7 @@ export function inspectStatusPilot() {
       startAnima();
     } else {
       if (retryCount >= MAX_RETRIES) {
-        toastr.error("Anima 启动失败：等待 酒馆助手 超时。", "依赖缺失");
+        reportAnimaFailure('load', { reason: 'helper' });
         return;
       }
       setTimeout(() => waitForTavernHelper(retryCount + 1), 500);

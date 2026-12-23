@@ -1,3 +1,4 @@
+import { reportAnimaFailure } from "./api.js";
 import { statusPrompts } from "../config/memory_prompts.js";
 import {
   getStatusSettings,
@@ -229,8 +230,9 @@ export function initStatusSettings() {
         .html('<i class="fa-solid fa-spinner fa-spin"></i> 处理中...')
         .prop("disabled", true);
 
+      const trace = { outcome: "not_sent" };
       try {
-        const result = await executeGCProcess();
+        const result = await executeGCProcess(trace);
         currentGCTargetId = result.targetMsgId;
         try {
           let oldVars = window.TavernHelper.getVariables({
@@ -259,8 +261,7 @@ export function initStatusSettings() {
         if (window.toastr)
           toastr.success(`状态校准完成，准备覆盖楼层 #${currentGCTargetId}`);
       } catch (err) {
-        if (window.toastr) toastr.error("校准失败: " + err.message);
-        console.error("[Anima GC Error]:", err);
+        reportAnimaFailure('calibration', { ...trace, error: err });
       } finally {
         $btnExecute.html(originalText).prop("disabled", false);
       }
@@ -311,21 +312,28 @@ export function initStatusSettings() {
     $btnApply.off("click").on("click", async (e) => {
       e.preventDefault();
       const yamlStr = $textarea.val();
+      let writing = false;
 
       try {
         const statusObj = yamlToObject(yamlStr);
         if (!statusObj) throw new Error("YAML 格式无效或为空");
 
+        writing = true;
+        let saved;
         if (currentGCTargetId !== -1) {
           // 如果成功捕获到了楼层ID，精准写入该楼层
-          await saveStatusToMessage(
+          saved = await saveStatusToMessage(
             currentGCTargetId,
             { anima_data: statusObj },
             "manual_ui",
           );
         } else {
           // 兜底方案：如果因为某些原因没找到基准楼层，写入最新层
-          await saveRealtimeStatusVariables({ anima_data: statusObj });
+          saved = await saveRealtimeStatusVariables({ anima_data: statusObj });
+        }
+        if (saved === false) {
+          reportAnimaFailure('calibration', { reason: 'storage', outcome: 'unconfirmed' });
+          return;
         }
 
         if (window.toastr)
@@ -338,8 +346,10 @@ export function initStatusSettings() {
 
         // 强制刷新上方的主状态输入框
         setTimeout(() => refreshStatusPanel(), 500);
-      } catch (err) {
-        if (window.toastr) toastr.error("写入失败: " + err.message);
+      } catch {
+        reportAnimaFailure('calibration', writing
+          ? { reason: 'storage', outcome: 'unconfirmed' }
+          : { reason: 'invalid', outcome: 'failed' });
       }
     });
 
@@ -1342,7 +1352,7 @@ function initYamlEditor() {
         }
         // 如果失败(false)，底层 triggerStatusUpdate 已经弹了红窗，这里就不用说话了
       } catch (err) {
-        toastr.error("同步失败: " + err.message);
+        reportAnimaFailure('status', { error: err });
       } finally {
         $icon.removeClass("fa-spinner fa-spin").addClass("fa-cloud-arrow-down");
       }
@@ -4327,7 +4337,7 @@ export function initFloatingSyncButton() {
       await requestPromise;
     } catch (err) {
       if (!isAbortError(err) && window.toastr) {
-        toastr.error("同步失败: " + (err?.message || "未知错误"));
+        reportAnimaFailure('status', { error: err });
       }
     } finally {
       if (floatingSyncPromise === requestPromise) {

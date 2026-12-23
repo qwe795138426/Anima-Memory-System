@@ -1,3 +1,4 @@
+import { apiEvidence, reportAnimaFailure } from '../scripts/api.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -14,7 +15,7 @@ for (const mode of ['switch', 'edit', 'draft', 'unchanged']) {
     const calls = [], errors = [];
     const noop = () => {};
     const scope = {
-      ...utils, SillyTavern: { getContext: () => ctx }, getSummarySettings: () => ({}),
+      ...utils, reportAnimaFailure, SillyTavern: { getContext: () => ctx }, getSummarySettings: () => ({}),
       window: { TavernHelper: { getChatMessages: () => ctx.chat } }, document: { dispatchEvent: noop },
       getLastSummarizedId: () => -1, getIndexConflictInfo: async () => null,
       processMessagesWithRegex: msgs => msgs, extractDictUpdates: () => [{ index: 'alice' }],
@@ -44,7 +45,7 @@ function setup(overrides = {}) {
   const pending = [], writes = [];
   const SillyTavern = { getContext: () => ctx };
   const scope = {
-    ...utils, SillyTavern, window: { dispatchEvent: noop }, activeStatusUpdates: new Set(),
+    ...utils, apiEvidence, reportAnimaFailure, SillyTavern, window: { dispatchEvent: noop }, activeStatusUpdates: new Set(),
     console: { log: noop, warn: noop, error: noop }, getStatusSettings: noop, getContextData: noop,
     constructStatusPrompt: async () => ({ messages: ['prompt'], baseStatus: { data: {} } }),
     throwIfStatusSyncAborted: noop, generateText: () => new Promise(resolve => pending.push(resolve)),
@@ -94,11 +95,13 @@ for (const mode of ['format', 'http', 'invalid', 'network', 'empty', 'unchanged'
   test('status reports ' + mode + ' once without retry, staging or writing', async () => {
     let paid = 0;
     const reports = [];
+    const rateLimit = new Error('sensitive');
     const { ctx, run, writes } = setup({
+      apiEvidence: error => error === rateLimit ? { reason: 'http', status: 429 } : undefined,
       window: { dispatchEvent() {}, _: {}, Zod: { z: {} } },
       generateText: async (_messages, _purpose, _config, options) => {
         paid++;
-        if (mode === 'http') throw Object.assign(new Error('sensitive'), { status: 429 });
+        if (mode === 'http') throw rateLimit;
         if (mode === 'network') throw Error('sensitive');
         options.onFirst(); options.onFirst();
         return { empty: '', format: 'not-json', invalid: '{"updates":{"hp":5}}', unchanged: '{"updates":{}}' }[mode];

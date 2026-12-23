@@ -1,6 +1,6 @@
 import { getAnimaConfig } from "./api.js"; // 引用你在 api.js 写的配置获取函数
 import { processMacros, createRenderContext } from "./utils.js";
-import { callBackend } from "./db_api.js";
+import { callBackend, reportDatabaseFailure } from "./db_api.js";
 import { getSmartCollectionId } from "./utils.js";
 import { getBm25BackendConfig } from "./bm25_logic.js";
 
@@ -500,11 +500,8 @@ export async function insertMemory(
       return { success: false, error: "后端未返回有效 ID" };
     }
   } catch (e) {
-    console.error("[Anima Debug] 💥 向量存入过程发生异常:", e);
-    if (window.toastr) {
-      toastr.error("向量化失败: " + e.message, "Anima RAG Error");
-    }
-    return { success: false, error: e.message };
+    reportDatabaseFailure(e, 'database');
+    return { success: false, error: '向量请求未确认，请核对数据库。' };
   }
 }
 function sanitizeId(id) {
@@ -802,14 +799,10 @@ export async function deleteMemory(collectionId, index) {
       index: index,
     });
 
-    console.log(`[Anima Client] 后端删除响应:`, response);
+    if (response?.success === false) reportDatabaseFailure(undefined, 'deletion');
     return response;
   } catch (err) {
-    console.error("[Anima Client] 删除向量失败:", err);
-    // 不抛出错误，以免阻断前端删除 UI，只弹窗警告
-    if (window.toastr) {
-      toastr.warning("本地记录已删，但后端向量删除失败: " + err.message);
-    }
+    reportDatabaseFailure(err, 'deletion');
   }
 }
 
@@ -829,13 +822,10 @@ export async function deleteBatchMemory(collectionId, batchId) {
       batch_id: batchId,
     });
 
-    console.log(`[Anima Client] Batch ${batchId} 向量清理响应:`, response);
+    if (response?.success === false) reportDatabaseFailure(undefined, 'deletion');
     return response;
   } catch (err) {
-    console.error("[Anima Client] 批量删除失败:", err);
-    if (window.toastr) {
-      toastr.warning("后端批量清理失败: " + err.message);
-    }
+    reportDatabaseFailure(err, 'deletion');
   }
 }
 
