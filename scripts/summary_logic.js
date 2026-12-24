@@ -1,5 +1,5 @@
 import { summaryPrompts } from "../config/memory_prompts.js";
-import { generateText } from "./api.js";
+import { generateText, reportAnimaFailure } from "./api.js";
 import {
   saveSummaryBatchToWorldbook,
   getIndexConflictInfo,
@@ -278,6 +278,7 @@ export async function requestSummaryFromAPI(
   contextMsgArray,
   currentTaskIndex = null,
   effect = null,
+  trace = {},
 ) {
   const { charName, charDesc, userName, userPersona } = getContextData();
   const lastIdx = getLastSummarizedIndex();
@@ -379,7 +380,8 @@ export async function requestSummaryFromAPI(
   console.log("[Anima] 总结输入条数", finalMessages.length);
 
   if (effect) await effect.begin();
-  return await generateText(finalMessages, "llm", null, { purpose: 'summary' });
+  trace.requested = true;
+  return await generateText(finalMessages, "llm", null, { purpose: 'summary', trace });
 }
 
 function getMetaKeyId() {
@@ -668,6 +670,8 @@ export async function runSummarizationTask({
 
   // 🔒 4. 上锁
   isSummarizing = true;
+  const trace = {};
+  let reason = 'failed';
 
   try {
     // =======================================================
@@ -901,15 +905,20 @@ export async function runSummarizationTask({
 
       // F. API 请求
       await effect?.beginRange?.(startId, targetEndId);
+      reason = 'failed';
+      trace.response = undefined;
       const rawResult = await requestSummaryFromAPI(
         settings,
         contextMsgArray,
         finalIndex,
         effect,
+        trace,
       );
       if (effect) await effect.check();
       if (!ownsRange()) return;
+      reason = 'empty';
       if (!rawResult) throw new Error("API 返回为空");
+      reason = 'format';
 
       console.log("[Anima] 已收到总结响应");
 
@@ -1050,6 +1059,7 @@ export async function runSummarizationTask({
       // 确保写入的是任务开始时锁定的那个聊天文件
       if (effect) await effect.check();
       if (!ownsRange()) return;
+      reason = 'storage';
       await saveSummaryBatchToWorldbook(
         summaryBatch,
         finalIndex,
@@ -1091,11 +1101,9 @@ export async function runSummarizationTask({
     return true;
   } catch (err) {
     console.error("[Anima] 自动化总结未完成");
-    if (err.message.includes("API返回片段")) {
-      alert("Anima 错误: " + err.message);
-    } else if (window.toastr) {
-      toastr.error("自动化总结未完成，请核对回执、用量及返回格式。");
-    }
+    if (!effect?.signal?.aborted) reportAnimaFailure('summary', {
+      effect, reason, error: err, response: trace.response, outcome: trace.requested ? 'unknown' : 'not_sent',
+    });
   } finally {
     setTimeout(() => {
       isSummarizing = false;

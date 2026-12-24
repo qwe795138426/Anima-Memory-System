@@ -13,7 +13,7 @@ import {
   captureChatOwner,
   captureMessageRange,
 } from "./utils.js";
-import { generateText } from "./api.js";
+import { apiEvidence, generateText, reportAnimaFailure } from "./api.js";
 import { safeGetChatWorldbookName } from "./worldbook_api.js";
 import { getScriptsByType, saveScriptsByType, SCRIPT_TYPES, regex_placement, substitute_find_regex } from "../../../regex/engine.js";
 
@@ -46,7 +46,7 @@ function throwIfStatusSyncAborted(signal) {
 }
 
 function isStatusAbortError(error) {
-  return error?.name === "AbortError";
+  try { return error?.name === "AbortError"; } catch { return false; }
 }
 
 function showStatusErrorToast(message) {
@@ -620,6 +620,12 @@ export async function triggerStatusUpdate(targetMsgId, options = {}) {
   const ownsTurn = () => range() && !signal?.aborted && (!effect || (effect.current() && effect.last === target && effect.index === Number(targetMsgId)));
   if (!ownsTurn() || activeStatusUpdates.has(target)) return false;
   activeStatusUpdates.add(target);
+  const trace = {};
+  let cause = 'failed';
+  let outcome = 'not_sent';
+  const fail = (reason, error = undefined) => {
+    if (!signal?.aborted) reportAnimaFailure('status', { effect, reason, error, response: trace.response, outcome, notify: showStatusErrorToast });
+  };
 
   // 辅助函数：强制刷新 UI (显示未同步或错误状态)
   const forceRefreshUI = () => {
@@ -641,6 +647,7 @@ export async function triggerStatusUpdate(targetMsgId, options = {}) {
     if (!ownsTurn() || !messages?.length) return false;
     // 1. 请求 API
     throwIfStatusSyncAborted(signal);
+    outcome = effect?.needsValidation ? 'unconfirmed' : 'unknown';
     if (effect?.needsValidation) {
       if (!options.recovered?.updates) return false;
       await effect.check();
@@ -650,18 +657,19 @@ export async function triggerStatusUpdate(targetMsgId, options = {}) {
     let first, responseText;
     try {
       responseText = effect?.needsValidation ? JSON.stringify(options.recovered) : await generateText(messages, "status", null, {
-        signal,
+        signal, trace,
         onFirst: effect?.report ? () => { first ??= effect.report('first'); } : undefined,
         statusTicket: effect?.pilot ? effect.dispatchTicket() : undefined,
       });
     } catch (error) {
-      await first;
-      const status = error?.status;
-      const stage = signal?.aborted ? 'cancelled' : error?.name === 'TimeoutError' ? 'timeout'
-        : status >= 400 ? 'http' : status === 0 ? 'network' : error?.message === '回复内容为空' ? 'empty'
-        : error?.message === '内容不完整或解析错误' || status === 200 ? 'format'
-        : error?.message?.startsWith('API 业务错误') ? 'http' : 'network';
-      await effect?.report?.(stage, status);
+      const evidence = apiEvidence(error);
+      const cancelled = signal?.aborted || isStatusAbortError(error);
+      cause = evidence?.reason ?? 'network';
+      const stage = cancelled ? 'cancelled' : ['http', 'network', 'empty', 'format'].includes(cause) ? cause : 'invalid';
+      try {
+        await first;
+        await effect?.report?.(stage, evidence?.status);
+      } catch { /* A lost telemetry ACK is not a new model failure. */ }
       throw error;
     }
     await first;
@@ -692,6 +700,7 @@ export async function triggerStatusUpdate(targetMsgId, options = {}) {
       typeof responseText !== "string" ||
       responseText.trim().length === 0
     ) {
+      fail('empty');
       await effect?.report?.('empty');
       console.warn("[Anima] 🛑 副API返回内容为空，停止更新。");
       forceRefreshUI();
@@ -700,6 +709,7 @@ export async function triggerStatusUpdate(targetMsgId, options = {}) {
 
     // 3. 解析 JSON
     let rawResult;
+    cause = 'format';
     try { rawResult = extractJsonResult(responseText); }
     catch (error) {
       await effect?.report?.('format');
@@ -712,6 +722,7 @@ export async function triggerStatusUpdate(targetMsgId, options = {}) {
 
     // 4. JSON 完整性检查
     if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+      fail('format');
       await effect?.report?.('format');
       console.warn("[Anima] ❌ JSON 解析失败 (payload为空)，停止更新。");
       forceRefreshUI();
@@ -720,6 +731,7 @@ export async function triggerStatusUpdate(targetMsgId, options = {}) {
 
     // 防止模型返回了报错信息 (例如 { "error": "..." })
     if (payload.error || payload.code || payload.detail) {
+      fail('http');
       await effect?.report?.('http');
       console.error("[Anima] 副 API 返回错误，停止更新");
       forceRefreshUI();
@@ -731,10 +743,12 @@ export async function triggerStatusUpdate(targetMsgId, options = {}) {
     // 但为了逻辑安全，我们假设 payload.updates 才是增量。
     const updates = Object.hasOwn(payload, 'updates') ? payload.updates : payload;
     if (!updates || typeof updates !== 'object' || Array.isArray(updates)) {
+      fail('format');
       await effect?.report?.('format');
       forceRefreshUI();
       return false;
     }
+    cause = 'invalid';
     await effect?.report?.('parsed');
 
     // 🔥【关键修复 Q1】空更新拦截
@@ -761,8 +775,9 @@ export async function triggerStatusUpdate(targetMsgId, options = {}) {
     );
 
     // 7. Zod 校验
+    const missingLibrary = (effect?.pilot || effect?.checkpoint || effect?.needsValidation) && (!(window.z ?? window.Zod?.z) || !window._);
     try {
-      if ((effect?.pilot || effect?.checkpoint || effect?.needsValidation) && (!(window.z ?? window.Zod?.z) || !window._)) throw Error("缺少状态校验库");
+      if (missingLibrary) throw Error("缺少状态校验库");
       candidateData = validateStatusData(candidateData, oldAnimaData);
       console.log("[Anima] Zod 校验通过 ✅");
       if (!effect?.pilot) showStatusChangeToast(updates);
@@ -770,12 +785,7 @@ export async function triggerStatusUpdate(targetMsgId, options = {}) {
       if (effect?.report) await effect.report('invalid');
       else if (effect?.pilot) await effect.progress("invalid");
       console.error("[Anima] 状态校验未通过");
-      if (window.toastr) {
-        window.toastr.error(
-          effect ? "状态校验未通过，未保存。" : `状态更新被拦截: ${validationError.message}`,
-          "Anima 安全中心",
-        );
-      }
+      fail(missingLibrary ? 'dependency' : 'invalid');
       forceRefreshUI();
       return false; // ❌ 终止：校验失败不写入
     }
@@ -795,7 +805,9 @@ export async function triggerStatusUpdate(targetMsgId, options = {}) {
     else if (effect?.pilot) await effect.progress("commit");
     if (effect) await effect.check();
     if (!ownsTurn()) return false;
+    cause = 'storage';
     const saved = await saveStatusToMessage(targetMsgId, { anima_data: candidateData }, "auto", effect);
+    if (saved === false && ownsChat()) fail('storage');
     if (saved === false || !ownsChat() || signal?.aborted || (effect && (saved !== true || !effect.current()))) return false;
 
     // 9. 成功后的事件广播
@@ -807,20 +819,14 @@ export async function triggerStatusUpdate(targetMsgId, options = {}) {
     return true;
   } catch (e) {
     if (!ownsChat()) return false;
-    if (isStatusAbortError(e)) {
+    if (signal?.aborted || isStatusAbortError(e)) {
       console.info(`[Anima Status] 用户取消状态同步：Msg #${targetMsgId}`);
       forceRefreshUI();
       return false;
     }
 
-    // 🔥【关键修复 Q2】异常捕获
-    // 这里捕获所有错误（包括 api.js 抛出的 401/500/空内容）
-    // 只要进入 catch，绝对不执行写入。
     console.error("[Anima] 状态更新失败");
-
-    // 显示更友好的错误提示 (e.message 现在会包含 api.js 传递的状态码)
-    showStatusErrorToast(effect ? "状态更新未确认，请核对任务回执与用量。" : "状态更新异常: " + e.message);
-
+    fail(cause, e);
     forceRefreshUI();
     return false; // ❌ 终止：报错不写入
   } finally {
@@ -1717,9 +1723,8 @@ export function initStatusMacro() {
 
       // 3. 返回结果 (移除 pre-wrap)
       return `<div style="font-family: inherit; line-height: 1.5;">${finalOutput}</div>`;
-    } catch (e) {
-      console.error("[Anima Render Error]", e);
-      return `<div style="color:red">Render Error: ${e.message}</div>`;
+    } catch {
+      return `<div style="color:red">状态渲染失败，请检查模板</div>`;
     }
   });
   window.TavernHelper.registerMacroLike(
@@ -1908,7 +1913,7 @@ export async function saveRealtimeStatusVariables(statusObj) {
     // *修正*: 根据你之前的代码上下文，这里传入 statusObj 即可，
     // 如果 statusObj 包含了 anima_data key，请确保 saveStatusToMessage 逻辑匹配。
     // 假设 statusObj 是 { 欧阳玥: {...} } 这种纯数据:
-    await saveStatusToMessage(targetId, statusObj, "manual_ui");
+    const saved = await saveStatusToMessage(targetId, statusObj, "manual_ui");
 
     // ============================================================
     // 🔥 恢复步骤 B: 广播事件 (Broadcast)
@@ -1930,7 +1935,7 @@ export async function saveRealtimeStatusVariables(statusObj) {
       console.warn("[Anima] UI 广播出错:", e);
     }
 
-    return true;
+    return saved !== false;
   } catch (e) {
     console.error("[Anima] Save Realtime failed:", e);
     throw e;
@@ -2602,23 +2607,25 @@ export async function buildGCPayload() {
 
 /**
  * 3. 供前端 UI 调用的主执行函数
+ * @param {{reason?: string, outcome?: string, response?: XMLHttpRequest}} [trace] 本次点击的诊断信息
  */
-export async function executeGCProcess() {
+export async function executeGCProcess(trace = {}) {
   // 【修改】接收 targetWriteId
   const { messages, baseStatus, targetWriteId } = await buildGCPayload();
 
   if (!messages || messages.length === 0) {
+    trace.reason = "prompt";
     throw new Error("生成的清洗提示词为空");
   }
 
   // 0. 严格调用 llm API (总结模型)
-  const responseText = await generateText(messages, "llm");
+  trace.outcome = "unknown";
+  const responseText = await generateText(messages, "llm", null, { trace });
 
   if (!responseText) {
+    trace.reason = "empty";
     throw new Error("模型返回内容为空");
   }
-
-  console.log("[Anima GC] LLM 原始返回:", responseText);
 
   // 1. 提取 JSON 增量更新
   const rawResult = extractJsonResult(responseText);
@@ -2630,10 +2637,9 @@ export async function executeGCProcess() {
         : rawResult;
     updates = payload.updates || payload;
   } else {
+    trace.reason = "format";
     throw new Error("未能从 LLM 回复中解析出有效的 JSON");
   }
-
-  console.log("[Anima GC] 提取到的增量更新 JSON:", updates);
 
   // 2. 将增量 JSON 与旧状态合并
   const mergedData = deepMergeUpdates(

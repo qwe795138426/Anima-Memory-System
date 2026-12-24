@@ -1850,11 +1850,10 @@ function bindRagEvents(settings) {
               $(this).remove();
             });
           } else {
-            toastr.error("删除失败");
             $btn.html(originHtml).prop("disabled", false);
           }
-        } catch (err) {
-          toastr.error("删除出错: " + err.message);
+        } catch {
+          toastr.error("向量删除未确认，请核对数据库。");
           $btn.html(originHtml).prop("disabled", false);
         }
       });

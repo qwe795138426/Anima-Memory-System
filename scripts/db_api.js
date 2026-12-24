@@ -1,5 +1,15 @@
-import { getAnimaConfig } from "./api.js";
+import { getAnimaConfig, reportAnimaFailure } from "./api.js";
 import { getEffectiveSettings } from "./rag_logic.js";
+
+const notified = new WeakSet();
+/**
+ * Outer handlers can also see local setup exceptions, before the AJAX callbacks run.
+ * @param {unknown} error Rejection identity only
+ * @param {'database'|'deletion'} stage Operation
+ */
+export function reportDatabaseFailure(error, stage) {
+  if (!notified.has(error)) reportAnimaFailure(stage, { outcome: 'unconfirmed' });
+}
 
 const PLUGIN_API_URL = "/api/plugins/anima-rag";
 
@@ -15,10 +25,10 @@ export async function callBackend(endpoint, payload, method = "POST", signal) {
 
   if (method === "POST" && (!apiCredentials.key || !apiCredentials.model)) {
     const errMsg = "缺少 API Key 或 Model 配置，请先在设置面板填写！";
-    console.error(`[Anima] ${errMsg}`);
-    // 强制弹窗
-    if (window.toastr) toastr.error(errMsg, "Anima API 拦截");
-    throw Object.assign(new Error(errMsg), { retryable: false });
+    const error = Object.assign(new Error(errMsg), { retryable: false });
+    notified.add(error);
+    try { window.toastr?.error(errMsg, "Anima API 拦截"); } catch { /* Keep the local refusal. */ }
+    throw error;
   }
 
   const requestBody = {
@@ -32,49 +42,36 @@ export async function callBackend(endpoint, payload, method = "POST", signal) {
   };
 
   return new Promise((resolve, reject) => {
-    let request;
+    let request, response;
     const abort = () => request?.abort();
     request = $.ajax({
       url: `${PLUGIN_API_URL}${endpoint}`,
       type: method,
+      xhr: () => (response = new window.XMLHttpRequest()),
       contentType: "application/json",
       data: JSON.stringify(requestBody),
       timeout: 30000, // 🟢 新增：30秒超时机制，防止请求死锁挂起
       success: (data) => {
         resolve(data);
       },
-      error: (jqXHR, textStatus, errorThrown) => {
+      error: (_jqXHR, textStatus) => {
         if (signal?.aborted) return reject(signal.reason);
         if (endpoint === '/query') {
           const message = '检索未完成，请核对用量。';
           return reject(Object.assign(new Error(message), { retryable: false }));
         }
-        let errMsg = "未知错误";
-
-        // 🟢 新增：细化网络层面的报错
-        if (jqXHR.status === 0) {
-          errMsg = "无法连接到后端服务器 (请检查 Node.js 后端是否启动)。";
-        } else if (textStatus === "timeout") {
-          errMsg = "向量 API 请求超时 (超过30秒)，请检查代理或网络。";
-        } else {
-          try {
-            const errData = JSON.parse(jqXHR.responseText);
-            errMsg = errData.message || errData.error || errMsg;
-          } catch (e) {
-            const rawText = jqXHR.responseText || jqXHR.statusText || "";
-            errMsg = rawText
-              .replace(/<[^>]*>?/gm, "")
-              .trim()
-              .replace(/\s+/g, " ")
-              .substring(0, 150);
-            if (!errMsg) errMsg = `HTTP Error ${jqXHR.status}`;
-          }
-        }
-
-        console.error(`[Anima Debug] ❌ Backend Error:`, errMsg);
-        // 失败直接弹窗
-        if (window.toastr) toastr.error(errMsg, "Anima 向量接口报错");
-        reject(new Error(errMsg));
+        const deleting = ['/delete', '/delete_batch', '/delete_collection'].includes(endpoint);
+        const error = new Error(deleting ? '向量删除未确认，请核对数据库。' : '向量请求未确认，请核对数据库。');
+        notified.add(error);
+        let reason = 'failed';
+        try {
+          if (textStatus === 'timeout') reason = 'timeout';
+          else if (textStatus === 'parsererror') reason = 'format';
+          else if (response) reason = response.status ? 'http' : 'network';
+        } catch { /* No reliable transport metadata. */ }
+        const outcome = deleting ? 'unconfirmed' : method === 'GET' ? 'failed' : 'unknown';
+        reportAnimaFailure(deleting ? 'deletion' : 'database', { reason, outcome, response });
+        reject(error);
       },
     });
     if (signal) {
@@ -96,7 +93,7 @@ export async function getAvailableCollections(signal) {
     // 你可能需要简单修改 callBackend 支持 GET，或者这里直接用 $.get
     // 下面是直接用 $.ajax 的写法，或者你修改 callBackend
   } catch (e) {
-    if (!signal?.aborted) console.error("获取列表失败");
+    if (!signal?.aborted) reportDatabaseFailure(e, 'database');
     return [];
   }
 }
@@ -114,13 +111,10 @@ export async function deleteCollection(collectionId) {
     const response = await callBackend("/delete_collection", {
       collectionId: collectionId,
     });
-    console.log(`[Anima Client] 数据库删除响应:`, response);
+    if (!response?.success) reportAnimaFailure('deletion', { outcome: 'unconfirmed' });
     return response;
   } catch (err) {
-    console.error("[Anima Client] 数据库删除失败:", err);
-    if (window.toastr) {
-      toastr.error("后端删除失败: " + err.message);
-    }
+    reportDatabaseFailure(err, 'deletion');
     return { success: false };
   }
 }
