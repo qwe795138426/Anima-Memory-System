@@ -1103,9 +1103,29 @@ export async function saveStatusToMessage(
       if (!effect.current()) return false;
       // The helper's redraw API also schedules a save. Use the host renderer
       // when available so an acknowledged write doesn't enqueue another one.
-      if (context.updateMessageBlock) context.updateMessageBlock(msgId, effect.last);
-      else await window.TavernHelper.setChatMessages([{ message_id: msgId }]);
+      let directRender = false;
+      if (context.updateMessageBlock) {
+        context.updateMessageBlock(msgId, effect.last);
+        directRender = true;
+      } else {
+        await window.TavernHelper.setChatMessages([{ message_id: msgId }]);
+      }
       if (!effect.current()) return false;
+      if (directRender) {
+        // updateMessageBlock only redraws the message text; message-level
+        // listeners (for example macro-like display transforms) rely on the
+        // host MESSAGE_UPDATED event. A missing or failing event API must not
+        // turn the already confirmed status write into a failure.
+        try {
+          const eventName = context.eventTypes?.MESSAGE_UPDATED;
+          const eventSource = context.eventSource;
+          if (eventName && typeof eventSource?.emit === 'function') {
+            Promise.resolve(eventSource.emit(eventName, msgId)).catch(() => {});
+          }
+        } catch (e) {
+          console.warn("[Anima] 通知消息更新事件失败:", e);
+        }
+      }
     } else {
       await window.TavernHelper.updateVariablesWith(variables => {
         if (!ownsChat()) throw Error('Status target changed');
